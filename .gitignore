@@ -1,0 +1,60 @@
+# 相依套件
+node_modules/
+
+# 建置與打包輸出（嚴禁提交安裝檔與 unpacked 執行檔）
+dist/
+out/
+release/
+*.exe
+*.blockmap
+*.AppImage
+*.dmg
+*.zip
+*.7z
+
+# TypeScript 增量編譯快取
+*.tsbuildinfo
+
+# 原生橋接 PyInstaller 封裝與 Python 虛擬環境
+native-bridge/dist/
+native-bridge/build/
+native-bridge/build-pyinstaller/
+native-bridge/.venv/
+native-bridge/site-packages/
+**/__pycache__/
+*.py[cod]
+*.spec
+
+# 環境變數與日誌
+.env
+.env.*
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# 測試暫存輸出與非精選截圖（README 僅保留 docs/screenshots/）
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+coverage/
+tests/e2e/screenshots/
+
+# 本機使用者資料與快取暫存
+lyrics-cache.json
+shelf.json
+notes.json
+settings.json
+timer.json
+focus-stats.json
+*.bak
+*.tmp
+
+# 作業系統與編輯器暫存
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

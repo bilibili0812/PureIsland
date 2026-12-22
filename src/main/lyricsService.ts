@@ -26,7 +26,7 @@ const MAX_CACHE_ENTRIES = 120
 const POSITIVE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000 // 30 天
 const NEGATIVE_CACHE_TTL_MS = 20 * 60 * 1000 // 20 分鐘（查無歌詞短效負快取）
 const REQUEST_TIMEOUT_MS = 4500
-const USER_AGENT = 'PureIsland/1.0.0 (Windows Desktop Dynamic Island)'
+const USER_AGENT = 'PureIsland/1.0.1 (Windows Desktop Dynamic Island)'
 
 const LyricsCacheEntrySchema = z.object({
   trackKey: z.string().min(1),

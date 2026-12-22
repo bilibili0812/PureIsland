@@ -225,6 +225,7 @@ export interface MediaServiceOptions {
     batteryPercent: number | null
     timestamp: number
   }) => void
+  onClipboardSequence?: (seq: number) => void
 }
 
 export class MediaService {
@@ -250,6 +251,7 @@ export class MediaService {
     batteryPercent: number | null
     timestamp: number
   }) => void
+  private readonly onClipboardSequence?: (seq: number) => void
 
   private state: MediaState = { ...DEFAULT_MEDIA_STATE, spectrum: [...EMPTY_SPECTRUM] }
   private volumeState: VolumeState = { ...DEFAULT_VOLUME_STATE }
@@ -268,6 +270,8 @@ export class MediaService {
   private dragApproachRequested = false
   private dragApproachZone: DragApproachZone | null = null
   private lastDragApproachConfigSig = ''
+  private spectrumConsumerVisible = true
+  private lastSpectrumEnabledSent: boolean | null = null
   private powerWatcherEnabled = true
   private bluetoothWatcherEnabled = true
   private lastPatchedHwnd: number | null = null
@@ -311,6 +315,7 @@ export class MediaService {
     this.onDragApproach = options.onDragApproach
     this.onPowerStatus = options.onPowerStatus
     this.onBluetoothConnected = options.onBluetoothConnected
+    this.onClipboardSequence = options.onClipboardSequence
   }
 
   public start(): void {
@@ -399,6 +404,31 @@ export class MediaService {
     this.bluetoothWatcherEnabled = enabled
     if (!this.activeMockMode && this.child) {
       this.writeToSidecar({ type: 'bluetooth', enabled })
+    }
+  }
+
+  /**
+   * 僅於畫面實際顯示頻譜條且視窗可見／未鎖定時啟用 30fps WASAPI 頻譜採樣，
+   * 避免收合 HUD、其他分頁、視窗隱藏或鎖定螢幕期間背景空跑 FFT 與 stdout IPC。
+   */
+  public setSpectrumActive(active: boolean): void {
+    if (this.spectrumConsumerVisible === active && this.lastSpectrumEnabledSent === active) {
+      return
+    }
+    this.spectrumConsumerVisible = active
+    if (!active && this.state.spectrum.some((v) => v > 0)) {
+      this.emitState({
+        ...this.state,
+        spectrum: [...EMPTY_SPECTRUM]
+      })
+    }
+    if (this.activeMockMode) {
+      this.syncMockTimers()
+      return
+    }
+    if (this.child && this.lastSpectrumEnabledSent !== active) {
+      this.lastSpectrumEnabledSent = active
+      this.writeToSidecar({ type: 'spectrum', enabled: active })
     }
   }
 
@@ -854,6 +884,8 @@ export class MediaService {
             enabled: this.dragApproachRequested,
             ...(this.dragApproachZone ? { zone: this.dragApproachZone } : {})
           })
+          this.lastSpectrumEnabledSent = this.spectrumConsumerVisible
+          this.writeToSidecar({ type: 'spectrum', enabled: this.spectrumConsumerVisible })
           this.writeToSidecar({ type: 'power', enabled: this.powerWatcherEnabled })
           this.writeToSidecar({ type: 'bluetooth', enabled: this.bluetoothWatcherEnabled })
           if (this.selectedSessionKey !== null) {
@@ -918,9 +950,23 @@ export class MediaService {
             })
           }
         } else if (msg.type === 'spectrum') {
+          const incoming = normalizeSpectrum(msg.bands)
+          const isAllZero = incoming.every((v) => v === 0)
+          const currentAllZero = this.state.spectrum.every((v) => v === 0)
+          if (
+            (!this.spectrumConsumerVisible ||
+              !this.state.hasMedia ||
+              this.state.track?.status !== 'playing') &&
+            !isAllZero
+          ) {
+            continue
+          }
+          if (isAllZero && currentAllZero) {
+            continue
+          }
           this.emitState({
             ...this.state,
-            spectrum: normalizeSpectrum(msg.bands)
+            spectrum: incoming
           })
         } else if (msg.type === 'volume') {
           this.emitVolume({
@@ -989,6 +1035,8 @@ export class MediaService {
           })
         } else if (msg.type === 'drag-approach') {
           this.onDragApproach?.(msg.phase)
+        } else if (msg.type === 'clipboard-seq') {
+          this.onClipboardSequence?.(msg.seq)
         } else if (msg.type === 'power-status') {
           this.onPowerStatus?.({
             hasBattery: msg.hasBattery,
@@ -1107,6 +1155,15 @@ export class MediaService {
     if (!this.child) return
     const proc = this.child
     this.child = null
+    this.lastSpectrumEnabledSent = null
+    try {
+      proc.stdout.removeAllListeners()
+      proc.stderr.removeAllListeners()
+      proc.removeAllListeners('error')
+      proc.removeAllListeners('exit')
+    } catch {
+      // 忽略卸除監聽器例外
+    }
     try {
       if (proc.stdin.writable) {
         proc.stdin.write('{"type":"shutdown"}\n')
@@ -1338,26 +1395,38 @@ export class MediaService {
       clearInterval(this.mockSpectrumTimer)
       this.mockSpectrumTimer = null
     }
-    if (this.mockProgressTimer) {
-      clearInterval(this.mockProgressTimer)
-      this.mockProgressTimer = null
-    }
 
     if (!this.activeMockMode || this.getActiveMockStatus() !== 'playing') {
+      if (this.mockProgressTimer) {
+        clearInterval(this.mockProgressTimer)
+        this.mockProgressTimer = null
+      }
+      return
+    }
+
+    if (this.spectrumConsumerVisible) {
+      this.mockSpectrumTimer = setInterval(() => {
+        if (
+          !this.activeMockMode ||
+          !this.spectrumConsumerVisible ||
+          this.getActiveMockStatus() !== 'playing'
+        ) {
+          return
+        }
+        this.mockPhase += 0.14
+        this.emitState({
+          ...this.state,
+          spectrum: this.computeMockSpectrum()
+        })
+      }, SPECTRUM_FPS_MS)
+    }
+
+    // 播放中切換頻譜可視狀態時不可重設 mockProgressTimer，避免遺失進度並觸發 >1.8s 回拉校準
+    if (this.mockProgressTimer) {
       return
     }
 
     this.mockLastTickMs = Date.now()
-
-    this.mockSpectrumTimer = setInterval(() => {
-      if (!this.activeMockMode || this.getActiveMockStatus() !== 'playing') return
-      this.mockPhase += 0.14
-      this.emitState({
-        ...this.state,
-        spectrum: this.computeMockSpectrum()
-      })
-    }, SPECTRUM_FPS_MS)
-
     this.mockProgressTimer = setInterval(() => {
       if (!this.activeMockMode || this.getActiveMockStatus() !== 'playing') return
       const now = Date.now()

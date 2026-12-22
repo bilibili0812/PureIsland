@@ -18,6 +18,7 @@ import {
   IslandModeNotifyInputSchema,
   MediaControlInputSchema,
   MediaSelectSessionInputSchema,
+  MediaSetSpectrumActiveInputSchema,
   NoteCreateInputSchema,
   NoteIdInputSchema,
   NoteQuickAppendInputSchema,
@@ -89,6 +90,7 @@ export const IPC_VALIDATION_SCHEMAS = {
   'window:update-hit-rect': HitRectSchema,
   [IPC_CHANNELS.MEDIA_CONTROL]: MediaControlInputSchema,
   [IPC_CHANNELS.MEDIA_SELECT_SESSION]: MediaSelectSessionInputSchema,
+  [IPC_CHANNELS.MEDIA_SET_SPECTRUM_ACTIVE]: MediaSetSpectrumActiveInputSchema,
   [IPC_CHANNELS.WEATHER_SEARCH_CITY]: WeatherCitySearchInputSchema,
   [IPC_CHANNELS.VOLUME_ADJUST]: VolumeAdjustInputSchema,
   [IPC_CHANNELS.AUDIO_SET_SESSION_VOLUME]: AudioSessionVolumeInputSchema,
@@ -142,6 +144,7 @@ export interface RegisterIpcDependencies {
   onSimulateDragApproach: (phase: 'enter' | 'leave') => void
   onCommitWindowDrag: (finalState: WindowPositionState) => Promise<WindowPositionState>
   onResetWindowPosition: () => Promise<WindowPositionState>
+  onSetSpectrumActive: (active: boolean) => void
   onShowCapsuleContextMenu: () => void
   onHideTemporarily: () => void
   onQuitApp: () => void
@@ -186,6 +189,7 @@ export function registerIpcHandlers(deps: RegisterIpcDependencies): () => void {
     onSimulateDragApproach,
     onCommitWindowDrag,
     onResetWindowPosition,
+    onSetSpectrumActive,
     onShowCapsuleContextMenu,
     onHideTemporarily,
     onQuitApp
@@ -240,19 +244,23 @@ export function registerIpcHandlers(deps: RegisterIpcDependencies): () => void {
 
   registerHandle(IPC_CHANNELS.WINDOW_GET_POSITION, () => windowManager.getPositionState())
 
+  registerHandle(IPC_CHANNELS.WINDOW_DRAG_PREPARE, () => {
+    windowManager.prepareWindowDrag()
+  })
+
   registerHandle(IPC_CHANNELS.WINDOW_DRAG_START, (_event, raw) => {
     parseIpcPayload(WindowDragStartInputSchema, raw, IPC_CHANNELS.WINDOW_DRAG_START)
     return windowManager.startWindowDrag()
   })
 
   registerHandle(IPC_CHANNELS.WINDOW_DRAG_MOVE, (_event, raw) => {
-    const input = parseIpcPayload(WindowDragMoveInputSchema, raw, IPC_CHANNELS.WINDOW_DRAG_MOVE)
-    return windowManager.moveWindowDrag(input.deltaX, input.deltaY)
+    parseIpcPayload(WindowDragMoveInputSchema, raw, IPC_CHANNELS.WINDOW_DRAG_MOVE)
+    return windowManager.moveWindowDrag()
   })
 
   registerHandle(IPC_CHANNELS.WINDOW_DRAG_END, async (_event, raw) => {
-    const input = parseIpcPayload(WindowDragEndInputSchema, raw, IPC_CHANNELS.WINDOW_DRAG_END)
-    const finalState = windowManager.endWindowDrag(input.deltaX, input.deltaY)
+    parseIpcPayload(WindowDragEndInputSchema, raw, IPC_CHANNELS.WINDOW_DRAG_END)
+    const finalState = windowManager.endWindowDrag()
     return onCommitWindowDrag(finalState)
   })
 
@@ -300,6 +308,15 @@ export function registerIpcHandlers(deps: RegisterIpcDependencies): () => void {
       IPC_CHANNELS.MEDIA_SELECT_SESSION
     )
     return mediaService.selectSession(input.sessionKey)
+  })
+
+  registerHandle(IPC_CHANNELS.MEDIA_SET_SPECTRUM_ACTIVE, (_event, raw) => {
+    const input = parseIpcPayload(
+      MediaSetSpectrumActiveInputSchema,
+      raw,
+      IPC_CHANNELS.MEDIA_SET_SPECTRUM_ACTIVE
+    )
+    onSetSpectrumActive(input.active)
   })
 
   registerHandle(IPC_CHANNELS.MEDIA_RECONNECT, () => {

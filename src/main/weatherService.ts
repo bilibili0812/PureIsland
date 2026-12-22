@@ -438,7 +438,7 @@ export class WeatherService {
         method: 'GET',
         headers: {
           Accept: 'application/json',
-          'User-Agent': 'PureIsland/1.0.0'
+          'User-Agent': 'PureIsland/1.0.1'
         },
         signal: controller.signal
       })

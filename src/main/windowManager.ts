@@ -15,10 +15,13 @@ import {
   DEFAULT_WINDOW_WIDTH_PX,
   clampWindowPositionToDisplays,
   computeDefaultTopCenterOrigin,
+  computeWindowDragStep,
+  createWindowDragSession,
   resolveWindowOriginFromSettings,
   selectDisplayForPoint,
   type ClampedWindowDragResult,
-  type DisplayWorkArea
+  type DisplayWorkArea,
+  type WindowDragSessionState
 } from '@shared/windowDrag'
 
 export const WINDOW_WIDTH = DEFAULT_WINDOW_WIDTH_PX
@@ -26,6 +29,7 @@ export const WINDOW_HEIGHT = DEFAULT_WINDOW_HEIGHT_PX
 
 const HIT_PADDING_PX = 2
 const CURSOR_POLL_INTERVAL_MS = 50
+const DRAG_POLL_INTERVAL_MS = 16
 
 export interface ScreenSampleRect {
   left: number
@@ -43,6 +47,7 @@ export class WindowManager {
   private currentSettings: AppSettings
   private isHiddenForFullscreen = false
   private manualHidden = false
+  private isScreenLocked = false
   private systemFullscreen = false
   private fullscreenProcessName = ''
   private fullscreenWindowTitle = ''
@@ -50,14 +55,25 @@ export class WindowManager {
   private manualOverrideInFullscreen = false
   private readonly onLayoutOrVisibilityChange?: (forceLuminanceSample?: boolean) => void
   private readonly onRequestPatchFrame?: (hwnd: number) => void
+  private readonly onCursorHoverChange?: (hovered: boolean) => void
+  private readonly onDragSnapPreviewChange?: (active: boolean) => void
   private lastIgnoreMouseEvents: boolean | null = null
+  private lastCursorHovered: boolean | null = null
+  private lastDragSnapPreview: boolean | null = null
   private islandMode: IslandMode = 'collapsed'
   private dragApproachActive = false
 
-  // 靈動島自由拖動狀態
+  // 靈動島自由拖動狀態（單一主程序 DIP 基準錨點 + 遲滯磁吸）
   private isDraggingWindow = false
-  private dragStartWinOrigin: { x: number; y: number } | null = null
-  private dragStartDisplayId: number | null = null
+  private pendingDragAnchor: {
+    startCursor: { x: number; y: number }
+    startWindowPos: { x: number; y: number }
+    startDisplayId: number | null
+    capturedAt: number
+  } | null = null
+  private dragSession: WindowDragSessionState | null = null
+  private dragTimer: NodeJS.Timeout | null = null
+  private lastDragCursorPos: { x: number; y: number } | null = null
   private lastDragResult: ClampedWindowDragResult | null = null
   private temporarilyAdjustedForExpanded = false
 
@@ -73,11 +89,15 @@ export class WindowManager {
   constructor(
     initialSettings: AppSettings,
     onLayoutOrVisibilityChange?: (forceLuminanceSample?: boolean) => void,
-    onRequestPatchFrame?: (hwnd: number) => void
+    onRequestPatchFrame?: (hwnd: number) => void,
+    onCursorHoverChange?: (hovered: boolean) => void,
+    onDragSnapPreviewChange?: (active: boolean) => void
   ) {
     this.currentSettings = initialSettings
     this.onLayoutOrVisibilityChange = onLayoutOrVisibilityChange
     this.onRequestPatchFrame = onRequestPatchFrame
+    this.onCursorHoverChange = onCursorHoverChange
+    this.onDragSnapPreviewChange = onDragSnapPreviewChange
   }
 
   public getNativeHwnd(): number | null {
@@ -146,13 +166,21 @@ export class WindowManager {
     }
 
     this.lastIgnoreMouseEvents = true
-    win.setIgnoreMouseEvents(true, { forward: true })
+    win.setIgnoreMouseEvents(true)
 
     win.once('ready-to-show', () => {
       if (!win.isDestroyed()) {
         this.requestPatchWindowFrame()
         if (!this.isHidden()) {
           win.showInactive()
+          // 鎖定初始視窗尺寸（避免 Windows 非整數 DPI 下出現 565×465 膨脹，統一與後續 setBounds 一致）
+          const initPos = this.computeInitialOrSettingsOrigin(this.currentSettings)
+          win.setBounds(
+            { x: initPos.x, y: initPos.y, width: WINDOW_WIDTH, height: WINDOW_HEIGHT },
+            false
+          )
+          this.recomputeCursorHitState()
+          this.startCursorMonitor()
           this.onLayoutOrVisibilityChange?.(true)
         }
       }
@@ -183,14 +211,21 @@ export class WindowManager {
 
     win.on('closed', () => {
       this.stopCursorMonitor()
+      this.stopDragMonitor()
       this.lastIgnoreMouseEvents = null
+      this.lastCursorHovered = null
+      this.lastDragSnapPreview = null
+      this.lastCursorPos = null
       this.isDraggingWindow = false
+      this.pendingDragAnchor = null
+      this.dragSession = null
+      this.lastDragCursorPos = null
+      this.lastDragResult = null
       this.window = null
     })
 
     this.window = win
     this.bindDisplayEvents()
-    this.startCursorMonitor()
 
     const rendererUrl = process.env['ELECTRON_RENDERER_URL']
     if (rendererUrl) {
@@ -279,76 +314,93 @@ export class WindowManager {
   }
 
   /**
-   * 開始拖動靈動島本體：鎖定視窗初始座標與非穿透狀態，確保高速拖動絕不掉出焦點
+   * 於滑鼠左鍵按下瞬間預先鎖定 DIP 基準錨點（不進入拖動、不影響點擊展開），
+   * 確保跨越 6px 拖動門檻後「按下膠囊的那個像素點」零落後死黏游標底下。
+   */
+  public prepareWindowDrag(): void {
+    const win = this.getWindow()
+    if (!win) {
+      this.pendingDragAnchor = null
+      return
+    }
+    const bounds = win.getBounds()
+    const startCursor = screen.getCursorScreenPoint()
+    const areas = this.getDisplayWorkAreas()
+    const activeDisplay = this.getDisplayAreaNearestPoint(startCursor, areas)
+    this.pendingDragAnchor = {
+      startCursor: { x: startCursor.x, y: startCursor.y },
+      startWindowPos: { x: bounds.x, y: bounds.y },
+      startDisplayId: activeDisplay?.id ?? null,
+      capturedAt: Date.now()
+    }
+  }
+
+  /**
+   * 開始拖動靈動島本體：
+   * 統一於主程序讀取 Electron DIP 座標（screen.getCursorScreenPoint() 與 win.getBounds()）
+   * 作為當次拖動唯一基準錨點，杜絕渲染層 CSS/DPI 縮放誤差與磁吸回饋抽搐。
    */
   public startWindowDrag(): WindowPositionState {
     const win = this.getWindow()
     if (!win) {
+      this.pendingDragAnchor = null
       return this.getPositionState()
     }
-    const bounds = win.getBounds()
     const areas = this.getDisplayWorkAreas()
-    const capsuleCx = bounds.x + this.hitRect.x + this.hitRect.width / 2
-    const capsuleCy = bounds.y + this.hitRect.y + this.hitRect.height / 2
-    const active = selectDisplayForPoint(areas, capsuleCx, capsuleCy, this.currentSettings.displayId)
+    const pending = this.pendingDragAnchor
+    this.pendingDragAnchor = null
+    const usePending = pending !== null && Date.now() - pending.capturedAt <= 5_000
+
+    const startCursor = usePending ? pending.startCursor : screen.getCursorScreenPoint()
+    const bounds = win.getBounds()
+    const startWindowPos = usePending ? pending.startWindowPos : { x: bounds.x, y: bounds.y }
+    const activeDisplay =
+      (usePending && pending.startDisplayId !== null
+        ? areas.find((d) => d.id === pending.startDisplayId) ?? null
+        : null) ?? this.getDisplayAreaNearestPoint(startCursor, areas)
 
     this.isDraggingWindow = true
     this.temporarilyAdjustedForExpanded = false
-    this.dragStartWinOrigin = { x: bounds.x, y: bounds.y }
-    this.dragStartDisplayId = active?.id ?? null
+    this.dragSession = createWindowDragSession({
+      startCursor,
+      startWindowPos,
+      startDisplay: activeDisplay,
+      topOffsetPx: this.currentSettings.topOffsetPx,
+      windowWidth: WINDOW_WIDTH
+    })
+    this.lastDragCursorPos = null
     this.lastDragResult = null
     this.setIgnoreMouseEvents(false)
+    this.updateDragFromCursor(true)
+    this.startDragMonitor()
     return this.getPositionState()
   }
 
   /**
-   * 拖動進行中即時以 win.setPosition(x, y) 跟隨游標，並夾緊至所屬螢幕可視邊界（含頂端置中磁吸）
+   * 拖動進行中一律從主程序 screen.getCursorScreenPoint() 取得目前游標 DIP 座標，
+   * 基於不可變基準錨點計算原始位置並套用水平 80/100px、垂直 +56/+74px 遲滯磁吸歸位。
    */
-  public moveWindowDrag(deltaX: number, deltaY: number): WindowPositionState {
+  public moveWindowDrag(): WindowPositionState {
     const win = this.getWindow()
     if (!win) {
       return this.getPositionState()
     }
-    if (!this.isDraggingWindow || !this.dragStartWinOrigin) {
+    if (!this.isDraggingWindow || !this.dragSession) {
       this.startWindowDrag()
     }
-    const startOrigin = this.dragStartWinOrigin ?? { x: win.getBounds().x, y: win.getBounds().y }
-    const areas = this.getDisplayWorkAreas()
-    const clamped = clampWindowPositionToDisplays({
-      desiredX: startOrigin.x + deltaX,
-      desiredY: startOrigin.y + deltaY,
-      hitRect: this.hitRect,
-      displays: areas,
-      topOffsetPx: this.currentSettings.topOffsetPx,
-      enableSnap: true,
-      windowWidth: WINDOW_WIDTH,
-      fallbackDisplayId: this.dragStartDisplayId ?? this.currentSettings.displayId
-    })
-
-    this.lastDragResult = clamped
-    const current = win.getBounds()
-    if (current.x !== clamped.x || current.y !== clamped.y) {
-      win.setPosition(clamped.x, clamped.y, false)
-    }
-
-    return {
-      x: clamped.x,
-      y: clamped.y,
-      displayId: clamped.displayId,
-      relativeX: clamped.relativeX,
-      relativeY: clamped.relativeY,
-      snappedToTopCenter: clamped.snappedToTopCenter,
-      isCustom: !clamped.snappedToTopCenter
-    }
+    return this.updateDragFromCursor(false)
   }
 
   /**
-   * 結束靈動島自由拖動：落地最終座標、同步推送實體像素座標給亮度採樣引擎並恢復點擊穿透判定
+   * 結束靈動島自由拖動：停止 16ms 拖動迴圈、執行最後一次 DIP 錨點結算、
+   * 同步推送最新實體像素座標給亮度採樣引擎並恢復點擊穿透判定。
    */
-  public endWindowDrag(deltaX: number, deltaY: number): WindowPositionState {
+  public endWindowDrag(): WindowPositionState {
+    this.stopDragMonitor()
+    const startDisplayId = this.dragSession?.startDisplayId ?? null
     let finalState: WindowPositionState
-    if (this.isDraggingWindow && this.dragStartWinOrigin) {
-      finalState = this.moveWindowDrag(deltaX, deltaY)
+    if (this.isDraggingWindow && this.dragSession) {
+      finalState = this.updateDragFromCursor(true)
     } else if (this.lastDragResult) {
       finalState = {
         x: this.lastDragResult.x,
@@ -363,22 +415,32 @@ export class WindowManager {
       finalState = this.getPositionState()
     }
 
-    const displayChanged =
-      this.dragStartDisplayId !== null && finalState.displayId !== this.dragStartDisplayId
+    const displayChanged = startDisplayId !== null && finalState.displayId !== startDisplayId
     this.isDraggingWindow = false
-    this.dragStartWinOrigin = null
-    this.dragStartDisplayId = null
+    this.pendingDragAnchor = null
+    this.dragSession = null
+    this.lastDragCursorPos = null
     this.lastDragResult = null
+    this.emitDragSnapPreview(false)
 
     const win = this.getWindow()
     if (win) {
-      // 跨不同 DPI 螢幕後修正視窗尺寸並重補 Win32/DWM 無框樣式，杜絕白條回歸
-      const cur = win.getBounds()
-      if (cur.width !== WINDOW_WIDTH || cur.height !== WINDOW_HEIGHT) {
-        win.setBounds(
-          { x: finalState.x, y: finalState.y, width: WINDOW_WIDTH, height: WINDOW_HEIGHT },
-          false
-        )
+      // 以單一 setBounds 統一鎖定視窗寬高與座標，並於跨不同 DPI 螢幕後重補 Win32/DWM 無框樣式
+      const settled = win.getBounds()
+      if (
+        !finalState.snappedToTopCenter &&
+        (settled.x !== finalState.x || settled.y !== finalState.y)
+      ) {
+        const areas = this.getDisplayWorkAreas()
+        const target = areas.find((d) => d.id === finalState.displayId)
+        const area = target?.workArea ?? { x: 0, y: 0, width: 1920, height: 1080 }
+        finalState = {
+          ...finalState,
+          x: settled.x,
+          y: settled.y,
+          relativeX: settled.x - area.x,
+          relativeY: settled.y - area.y
+        }
       }
       if (displayChanged) {
         this.requestPatchWindowFrame()
@@ -403,14 +465,19 @@ export class WindowManager {
     const win = this.getWindow()
     if (!win) return
     const { x, y } = this.computeInitialOrSettingsOrigin(this.currentSettings)
+    const rx = Math.round(x)
+    const ry = Math.round(y)
     this.temporarilyAdjustedForExpanded = false
     const current = win.getBounds()
-    if (current.width === WINDOW_WIDTH && current.height === WINDOW_HEIGHT) {
-      if (current.x !== x || current.y !== y) {
-        win.setPosition(x, y, false)
-      }
-    } else {
-      win.setBounds({ x, y, width: WINDOW_WIDTH, height: WINDOW_HEIGHT }, false)
+    // 嚴禁使用 win.setPosition()：Electron 在 Windows 非整數 DPI（如 115%/125%）下會每次累加膨脹寬高
+    if (
+      current.x !== rx ||
+      current.y !== ry ||
+      Math.abs(current.width - WINDOW_WIDTH) > 1 ||
+      Math.abs(current.height - WINDOW_HEIGHT) > 1
+    ) {
+      win.setBounds({ x: rx, y: ry, width: WINDOW_WIDTH, height: WINDOW_HEIGHT }, false)
+      this.recomputeCursorHitState()
     }
     this.onLayoutOrVisibilityChange?.(forceLuminanceSample)
   }
@@ -421,11 +488,8 @@ export class WindowManager {
     const effectiveIgnore = this.isDraggingWindow ? false : ignore
     if (this.lastIgnoreMouseEvents === effectiveIgnore) return
     this.lastIgnoreMouseEvents = effectiveIgnore
-    if (effectiveIgnore) {
-      win.setIgnoreMouseEvents(true, { forward: true })
-    } else {
-      win.setIgnoreMouseEvents(false)
-    }
+    // 嚴禁使用 { forward: true }：避免 Chromium 常駐滑鼠轉發勾子造成 Windows 全域游標頓挫
+    win.setIgnoreMouseEvents(effectiveIgnore)
   }
 
   public setHitRect(rect: HitRect): void {
@@ -446,12 +510,31 @@ export class WindowManager {
     }
 
     if (changed) {
+      this.recomputeCursorHitState()
       this.onLayoutOrVisibilityChange?.(false)
     }
   }
 
   public isHidden(): boolean {
-    return this.manualHidden || this.isHiddenForFullscreen
+    return this.manualHidden || this.isHiddenForFullscreen || this.isScreenLocked
+  }
+
+  public setScreenLocked(locked: boolean): void {
+    if (this.isScreenLocked === locked) return
+    this.isScreenLocked = locked
+    if (locked) {
+      this.stopCursorMonitor()
+      this.setIgnoreMouseEvents(true)
+      this.emitCursorHover(false)
+      this.onLayoutOrVisibilityChange?.(false)
+      return
+    }
+    const win = this.getWindow()
+    if (win && win.isVisible() && !this.isHidden()) {
+      this.recomputeCursorHitState()
+      this.startCursorMonitor()
+      this.onLayoutOrVisibilityChange?.(true)
+    }
   }
 
   public getIslandMode(): IslandMode {
@@ -482,6 +565,7 @@ export class WindowManager {
     }
 
     if (changed) {
+      this.recomputeCursorHitState()
       this.onLayoutOrVisibilityChange?.(false)
     }
   }
@@ -545,7 +629,9 @@ export class WindowManager {
 
   public hideTemporarily(): void {
     this.manualHidden = true
+    this.stopCursorMonitor()
     this.setIgnoreMouseEvents(true)
+    this.emitCursorHover(false)
     const win = this.getWindow()
     if (win && win.isVisible()) {
       win.hide()
@@ -557,9 +643,11 @@ export class WindowManager {
     if (!this.manualHidden) return
     this.manualHidden = false
     const win = this.getWindow()
-    if (win && !this.isHiddenForFullscreen) {
+    if (win && !this.isHiddenForFullscreen && !this.isScreenLocked) {
       win.showInactive()
       win.setAlwaysOnTop(true, 'screen-saver')
+      this.recomputeCursorHitState()
+      this.startCursorMonitor()
     }
     this.onLayoutOrVisibilityChange?.(true)
   }
@@ -651,13 +739,121 @@ export class WindowManager {
     }
     win.setAlwaysOnTop(true, 'screen-saver')
     win.focus()
+    if (!this.isHidden()) {
+      this.startCursorMonitor()
+    }
   }
 
   public destroy(): void {
     this.stopCursorMonitor()
+    this.stopDragMonitor()
     screen.removeListener('display-added', this.handleDisplayChange)
     screen.removeListener('display-removed', this.handleDisplayChange)
     screen.removeListener('display-metrics-changed', this.handleDisplayChange)
+  }
+
+  private getDisplayAreaNearestPoint(
+    point: { x: number; y: number },
+    areas: readonly DisplayWorkArea[]
+  ): DisplayWorkArea | null {
+    if (areas.length === 0) return null
+    try {
+      const nearest = screen.getDisplayNearestPoint(point)
+      const matched = areas.find((d) => d.id === nearest.id)
+      if (matched) return matched
+    } catch {
+      // 退回幾何距離選取螢幕
+    }
+    return selectDisplayForPoint(areas, point.x, point.y, this.currentSettings.displayId)
+  }
+
+  private updateDragFromCursor(force: boolean): WindowPositionState {
+    const win = this.getWindow()
+    if (!win || !this.dragSession) {
+      return this.getPositionState()
+    }
+    const currCursor = screen.getCursorScreenPoint()
+    if (
+      !force &&
+      this.lastDragResult &&
+      this.lastDragCursorPos &&
+      this.lastDragCursorPos.x === currCursor.x &&
+      this.lastDragCursorPos.y === currCursor.y
+    ) {
+      return {
+        x: this.lastDragResult.x,
+        y: this.lastDragResult.y,
+        displayId: this.lastDragResult.displayId,
+        relativeX: this.lastDragResult.relativeX,
+        relativeY: this.lastDragResult.relativeY,
+        snappedToTopCenter: this.lastDragResult.snappedToTopCenter,
+        isCustom: !this.lastDragResult.snappedToTopCenter
+      }
+    }
+
+    this.lastDragCursorPos = { x: currCursor.x, y: currCursor.y }
+    const areas = this.getDisplayWorkAreas()
+    const targetDisplay = this.getDisplayAreaNearestPoint(currCursor, areas)
+    const step = computeWindowDragStep({
+      session: this.dragSession,
+      currCursor,
+      hitRect: this.hitRect,
+      displays: areas,
+      topOffsetPx: this.currentSettings.topOffsetPx,
+      windowWidth: WINDOW_WIDTH,
+      preferredDisplayId: targetDisplay?.id ?? null
+    })
+
+    this.dragSession = step.nextSession
+    this.lastDragResult = {
+      x: step.x,
+      y: step.y,
+      displayId: step.displayId,
+      relativeX: step.relativeX,
+      relativeY: step.relativeY,
+      snappedToTopCenter: step.snappedToTopCenter
+    }
+    this.emitDragSnapPreview(step.snappedToTopCenter)
+
+    const current = win.getBounds()
+    // 關鍵修復：一律使用 setBounds 鎖定邏輯寬高，杜絕 Electron setPosition() 在 115%/125% DPI 下逐幀膨脹視窗
+    if (current.x !== step.x || current.y !== step.y) {
+      win.setBounds({ x: step.x, y: step.y, width: WINDOW_WIDTH, height: WINDOW_HEIGHT }, false)
+    }
+
+    return {
+      x: step.x,
+      y: step.y,
+      displayId: step.displayId,
+      relativeX: step.relativeX,
+      relativeY: step.relativeY,
+      snappedToTopCenter: step.snappedToTopCenter,
+      isCustom: !step.snappedToTopCenter
+    }
+  }
+
+  private emitDragSnapPreview(active: boolean): void {
+    if (this.lastDragSnapPreview === active) return
+    this.lastDragSnapPreview = active
+    this.onDragSnapPreviewChange?.(active)
+  }
+
+  private startDragMonitor(): void {
+    if (this.dragTimer) return
+    this.dragTimer = setInterval(() => {
+      if (!this.isDraggingWindow || !this.dragSession) {
+        this.stopDragMonitor()
+        return
+      }
+      this.updateDragFromCursor(false)
+    }, DRAG_POLL_INTERVAL_MS)
+  }
+
+  private stopDragMonitor(): void {
+    if (this.dragTimer) {
+      clearInterval(this.dragTimer)
+      this.dragTimer = null
+    }
   }
 
   private ensureExpandedWithinWorkArea(): void {
@@ -677,7 +873,7 @@ export class WindowManager {
     })
     if (clamped.x !== bounds.x || clamped.y !== bounds.y) {
       this.temporarilyAdjustedForExpanded = true
-      win.setPosition(clamped.x, clamped.y, false)
+      win.setBounds({ x: clamped.x, y: clamped.y, width: WINDOW_WIDTH, height: WINDOW_HEIGHT }, false)
     }
   }
 
@@ -724,12 +920,16 @@ export class WindowManager {
     const win = this.getWindow()
     if (!win) return
 
-    if (decision.shouldHide || this.manualHidden) {
+    if (decision.shouldHide || this.manualHidden || this.isScreenLocked) {
+      this.stopCursorMonitor()
       this.setIgnoreMouseEvents(true)
+      this.emitCursorHover(false)
       win.hide()
     } else {
       win.showInactive()
       win.setAlwaysOnTop(true, 'screen-saver')
+      this.recomputeCursorHitState()
+      this.startCursorMonitor()
     }
     this.onLayoutOrVisibilityChange?.(false)
   }
@@ -752,10 +952,34 @@ export class WindowManager {
     screen.on('display-metrics-changed', this.handleDisplayChange)
   }
 
+  private emitCursorHover(hovered: boolean): void {
+    if (this.lastCursorHovered === hovered) return
+    // 初始化時若游標原本就在膠囊外部，不需重複推送 hover=false，僅記錄狀態
+    if (this.lastCursorHovered === null && !hovered) {
+      this.lastCursorHovered = false
+      return
+    }
+    this.lastCursorHovered = hovered
+    this.onCursorHoverChange?.(hovered)
+  }
+
+  private isCursorInsideHitRect(cursor: { x: number; y: number }, bounds: Electron.Rectangle): boolean {
+    const localX = cursor.x - bounds.x
+    const localY = cursor.y - bounds.y
+    const r = this.hitRect
+    return (
+      localX >= r.x - HIT_PADDING_PX &&
+      localX <= r.x + r.width + HIT_PADDING_PX &&
+      localY >= r.y - HIT_PADDING_PX &&
+      localY <= r.y + r.height + HIT_PADDING_PX
+    )
+  }
+
   private recomputeCursorHitState(): void {
     const win = this.getWindow()
     if (!win || !win.isVisible() || this.isHidden()) {
       this.setIgnoreMouseEvents(true)
+      this.emitCursorHover(false)
       return
     }
     if (this.isDraggingWindow || this.dragApproachActive) {
@@ -763,23 +987,23 @@ export class WindowManager {
       return
     }
     const cursor = screen.getCursorScreenPoint()
-    const bounds = win.getBounds()
-    const localX = cursor.x - bounds.x
-    const localY = cursor.y - bounds.y
-    const r = this.hitRect
-    const inside =
-      localX >= r.x - HIT_PADDING_PX &&
-      localX <= r.x + r.width + HIT_PADDING_PX &&
-      localY >= r.y - HIT_PADDING_PX &&
-      localY <= r.y + r.height + HIT_PADDING_PX
+    this.lastCursorPos = { x: cursor.x, y: cursor.y }
+    const inside = this.isCursorInsideHitRect(cursor, win.getBounds())
     this.setIgnoreMouseEvents(!inside)
+    this.emitCursorHover(inside)
   }
 
   private startCursorMonitor(): void {
-    this.stopCursorMonitor()
+    if (this.cursorTimer) return
+    const win = this.getWindow()
+    if (!win || this.isHidden()) return
+
     this.cursorTimer = setInterval(() => {
-      const win = this.getWindow()
-      if (!win || !win.isVisible() || this.isHidden()) {
+      const currentWin = this.getWindow()
+      if (!currentWin || !currentWin.isVisible() || this.isHidden()) {
+        this.stopCursorMonitor()
+        this.setIgnoreMouseEvents(true)
+        this.emitCursorHover(false)
         return
       }
       if (this.isDraggingWindow || this.dragApproachActive) {
@@ -796,17 +1020,9 @@ export class WindowManager {
       }
       this.lastCursorPos = { x: cursor.x, y: cursor.y }
 
-      const bounds = win.getBounds()
-      const localX = cursor.x - bounds.x
-      const localY = cursor.y - bounds.y
-      const r = this.hitRect
-      const inside =
-        localX >= r.x - HIT_PADDING_PX &&
-        localX <= r.x + r.width + HIT_PADDING_PX &&
-        localY >= r.y - HIT_PADDING_PX &&
-        localY <= r.y + r.height + HIT_PADDING_PX
-
+      const inside = this.isCursorInsideHitRect(cursor, currentWin.getBounds())
       this.setIgnoreMouseEvents(!inside)
+      this.emitCursorHover(inside)
     }, CURSOR_POLL_INTERVAL_MS)
   }
 

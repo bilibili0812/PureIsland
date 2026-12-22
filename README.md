@@ -9,7 +9,7 @@
 三段式透明懸浮 · 深淺畫面自動切換 · Win32/DWM 零白框 · YouTube 字幕＋LRCLIB 動態歌詞  
 頂端一甩拖放 · 分程式獨立混音 · 神速指令列 · 下載／藍牙／電池 HUD · 待機微時鐘與極簡天氣
 
-![版本](https://img.shields.io/badge/版本-v1.0.0-0f172a?style=flat-square)
+![版本](https://img.shields.io/badge/版本-v1.0.1-0f172a?style=flat-square)
 ![平台](https://img.shields.io/badge/平台-Windows%2010%20%2F%2011-0284c7?style=flat-square)
 ![授權](https://img.shields.io/badge/授權-MIT-10b981?style=flat-square)
 ![原生橋接](https://img.shields.io/badge/原生橋接-免安裝%20Python-334155?style=flat-square)
@@ -33,7 +33,7 @@
 - **三段式透明懸浮互動**：收合待機且無動態歌詞與即時提醒時自動柔化為半透明（預設 `48%`，可調 `25%–95%`）；**顯示同步動態歌詞時強制保持清晰不透明**；滑鼠游標移上 `180ms` 恢復清晰不透明並微幅浮起（不搶先彈開，方便滾輪調音量、中鍵靜音、右鍵選單與拖動）；左鍵單擊才平滑展開（亦保留舊版「懸停自動展開」相容設定）。
 - **深淺畫面自動切換**：透過 Win32 GDI 僅採樣膠囊外部 `16px` 共 `10` 個像素點（絕不採樣自身），搭配 $L = 0.299R + 0.587G + 0.114B$ 與 `115 / 145` 遲滯區間防閃爍，自動於「淺色純白」與「深色曜石」之間 300ms 平滑過渡（手動鎖定或隱藏時立即停採樣）。
 - **Win32 / DWM 零白框透明視窗**：強制清除視窗非客戶端標題列樣式旗標並停用 DWM 非客戶端繪製（`WS_POPUP`、`WS_EX_TOOLWINDOW`、`DWMNCRP_DISABLED`、`NonClientDelta = 0`），歷經聚焦輸入與失焦穿透循環仍零白條殘影。
-- **靈動島自由拖動與跨螢幕記憶**：按住收合膠囊或展開態頂部空白列位移超過 `6px` 即可自由拖移至任意角落或延伸螢幕（放開絕不誤觸展開），支援工作區邊界夾緊、頂端正中央 `< 24px` 輕微磁吸與座標持久化；拖動後自動同步背景亮度採樣座標，並於右鍵選單、系統匣與設定頁提供「重設靈動島位置（置頂置中）」。
+- **靈動島自由拖動與跨螢幕記憶**：按住收合膠囊或展開態頂部空白列位移超過 `6px` 即可自由拖移至任意角落或延伸螢幕（放開絕不誤觸展開），支援工作區邊界夾緊、頂端正中央寬鬆矩形遲滯磁吸（水平 `±80px`、垂直 `+56px` 吸附）與座標持久化；拖動後自動同步背景亮度採樣座標，並於右鍵選單、系統匣與設定頁提供「重設靈動島位置（置頂置中）」。
 - **YouTube 字幕＋LRCLIB 動態歌詞與單一連續播放時鐘**：
   - 自動偵測 Chrome／Edge／Firefox／Brave 等瀏覽器與 YouTube 特徵，智慧清洗 `【Official MV】`、`4K`、`動態歌詞`、`中字`、`- Topic` 等雜訊並雙向組合查詢 **LRCLIB**（本機 120 首 LRU 快取）。
   - 查無時間軸歌詞時，可於背景安全抓取 YouTube 公開字幕（繁體中文優先 → 日文／英文原文字幕 → 自動產生字幕，單次上限 `5000ms`），並支援展開態「**完整歌詞**」面板、來源標籤與點擊任一句直接 Seek 跳轉。
@@ -69,7 +69,7 @@
 - **執行環境**：免安裝 Python（安裝包已內嵌獨立原生橋接執行檔）
 
 ### 安裝步驟
-1. 前往 **[GitHub Releases（v1.0.0）](https://github.com/bilibili0812/PureIsland/releases/latest)** 頁面，下載正式安裝檔 **[PureIsland-Setup-1.0.0.exe](https://github.com/bilibili0812/PureIsland/releases/download/v1.0.0/PureIsland-Setup-1.0.0.exe)**。
+1. 前往 **[GitHub Releases（v1.0.1）](https://github.com/bilibili0812/PureIsland/releases/latest)** 頁面，下載正式安裝檔 **[PureIsland-Setup-1.0.1.exe](https://github.com/bilibili0812/PureIsland/releases/download/v1.0.1/PureIsland-Setup-1.0.1.exe)**。
 2. 執行安裝檔並依繁體中文精靈指示完成安裝（預設安裝至目前使用者目錄，免系統管理員權限，並自動建立桌面與「開始」功能表捷徑）。
 3. 啟動後，靈動島會出現在螢幕頂端正中央，右下角 Windows 系統匣也會常駐 PureIsland 圖示。
 
@@ -139,7 +139,7 @@ npm run test:unit
 npm run build
 npm run test:e2e
 
-# 7. 完整打包 Windows NSIS 正式安裝檔（輸出至 dist/PureIsland-Setup-1.0.0.exe）
+# 7. 完整打包 Windows NSIS 正式安裝檔（輸出至 dist/PureIsland-Setup-1.0.1.exe）
 npm run package:installer
 ```
 
@@ -162,7 +162,7 @@ npm run package:installer
 請確認已開啟「設定 → 外觀與互動」中的「收合態同步動態歌詞」與「YouTube 查無歌詞時嘗試抓取影片字幕」；若仍無顯示，請至「設定 → 系統診斷」確認橋接狀態為「SMTC 與 WASAPI 已連線」或點擊「重連橋接」。
 
 **Q3：拖動靈動島後想回到螢幕頂端正中央怎麼操作？**  
-拖近頂端正中央 `< 24px` 會自動磁吸對齊，亦可於「收合膠囊右鍵選單」、「系統匣右鍵選單」或「設定 → 外觀與互動」點擊「**重設靈動島位置（置頂置中）**」一鍵歸位。
+拖近頂端正中央寬鬆矩形磁吸帶（水平 `±80px`、垂直 `+56px`）會自動磁吸對齊，亦可於「收合膠囊右鍵選單」、「系統匣右鍵選單」或「設定 → 外觀與互動」點擊「**重設靈動島位置（置頂置中）**」一鍵歸位。
 
 **Q4：執行安裝檔時防毒軟體提示或出現 SmartScreen 警示？**  
 因個人專案尚未購買商用程式碼簽章憑證，首次執行可能出現「其他資訊 → 仍要執行」提示；若特定防毒軟體誤攔 `resources\native-bridge\pure-island-bridge\pure-island-bridge.exe`，將 PureIsland 安裝資料夾加入排除清單即可。

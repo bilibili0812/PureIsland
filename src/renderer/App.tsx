@@ -147,6 +147,8 @@ export const App: React.FC = () => {
   const dragApproachCancelTimerRef = useRef<number | null>(null)
   const dropFeedbackTimerRef = useRef<number | null>(null)
   const islandModeRef = useRef<string>('collapsed')
+  const collapsedVariantRef = useRef<CollapsedVariant>('default')
+  const isDraggingWindowRef = useRef(false)
   const volumeWheelRef = useRef<VolumeWheelController | null>(null)
   const wheelTrackCooldownRef = useRef<number>(0)
   const isRecordingHotkeyRef = useRef(false)
@@ -184,6 +186,7 @@ export const App: React.FC = () => {
   const [timerAmbientOpen, setTimerAmbientOpen] = useState(false)
   const [guideOpen, setGuideOpen] = useState(false)
   const [isShellHovered, setIsShellHovered] = useState(false)
+  const [isDragSnapPreview, setIsDragSnapPreview] = useState(false)
   const playbackAnchorRef = useRef<PlaybackAnchor | null>(null)
   const [displayPositionSec, setDisplayPositionSec] = useState<number>(0)
   const lastMouseClientRef = useRef<{ x: number; y: number } | null>(null)
@@ -194,7 +197,7 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS)
   const [hotkeyStatuses, setHotkeyStatuses] = useState<HotkeyStatusEntry[]>([])
   const [displays, setDisplays] = useState<DisplayInfo[]>([])
-  const [appVersion, setAppVersion] = useState('1.0.0')
+  const [appVersion, setAppVersion] = useState('1.0.1')
 
   const { playChime } = useAudioChime()
   const ambient = useAmbientMixer()
@@ -256,6 +259,8 @@ export const App: React.FC = () => {
 
   const collapsedVariant: CollapsedVariant =
     resolvedHudKind === 'drag-target' ? 'default' : resolvedHudKind
+  collapsedVariantRef.current = collapsedVariant
+  isDraggingWindowRef.current = isDraggingWindow
 
   const hasSyncedLyric = Boolean(
     settings.syncedLyricsEnabled &&
@@ -331,15 +336,26 @@ export const App: React.FC = () => {
   const showMicMutedDot =
     settings.showMicMutedIndicator && audioSystem.mic.available && audioSystem.mic.muted
 
-  // 像素級點擊穿透追蹤
+  // 像素級點擊穿透邊界同步（主程序單一 50ms 座標檢測器接管點擊穿透與懸停，無 { forward: true } 勾子）
   useHitRegion({
     targetRef: shellRef,
     mode: island.mode,
     activeTab: island.activeTab,
-    isDragOver: island.isDragOver,
-    isDraggingWindow,
     layoutKey: `${collapsedVariant}-${hasSyncedLyric ? 'lyr' : 'nolyr'}-${primaryActiveDownload ? 'dl' : 'nodl'}-${dropSuccessMessage ? 'dropok' : 'nodrop'}-${guideOpen ? 'guide' : 'noguide'}-${mediaFullLyricsOpen ? 'fulllyr' : 'nofulllyr'}-${mediaMixerOpen ? 'mix' : 'nomix'}-${timerAmbientOpen ? 'amb' : 'noamb'}-${commandResultCount}`
   })
+
+  // 僅於畫面實際顯示頻譜條且音樂播放中時啟用 30fps WASAPI 頻譜採樣
+  const isSpectrumVisible =
+    isTrackPlaying &&
+    ((island.mode === 'collapsed' && collapsedVariant === 'default' && !dropSuccessMessage) ||
+      (island.mode === 'expanded' &&
+        !guideOpen &&
+        island.activeTab === 'media' &&
+        !mediaFullLyricsOpen &&
+        !mediaMixerOpen))
+  useEffect(() => {
+    void window.pureIsland?.media.setSpectrumActive(isSpectrumVisible)
+  }, [isSpectrumVisible])
 
   // 追蹤滑鼠座標與離開文件時同步清除懸停狀態，確保三段式待機半透明零卡死
   useEffect(() => {
@@ -723,6 +739,18 @@ export const App: React.FC = () => {
         togglePin()
       } else if (cmd.type === 'mic-hud') {
         showMicHud(Boolean(cmd.micMuted))
+      } else if (cmd.type === 'drag-snap-preview') {
+        setIsDragSnapPreview(Boolean(cmd.snapActive))
+      } else if (cmd.type === 'cursor-hover') {
+        const hovered = Boolean(cmd.hovered)
+        setIsShellHovered(hovered)
+        if (hovered) {
+          if (collapsedVariantRef.current === 'default') {
+            handlePointerEnter()
+          }
+        } else if (!isDraggingWindowRef.current) {
+          handlePointerLeave()
+        }
       } else if (cmd.type === 'drag-approach-enter') {
         if (dragApproachCancelTimerRef.current !== null) {
           window.clearTimeout(dragApproachCancelTimerRef.current)
@@ -779,7 +807,9 @@ export const App: React.FC = () => {
     showBluetoothHud,
     showDownloadCompleteHud,
     notifyDragEnter,
-    notifyDragLeave
+    notifyDragLeave,
+    handlePointerEnter,
+    handlePointerLeave
   ])
 
   // 展開態自訂內部快捷鍵監聽（切換分頁、Esc 收合、媒體上一首／播放暫停／下一首）
@@ -2153,7 +2183,7 @@ export const App: React.FC = () => {
     <MotionConfig reducedMotion="user">
       <main
         data-theme={themeState.resolvedTheme}
-        className="flex h-screen w-screen items-start justify-center bg-transparent pt-2.5"
+        className="flex h-screen w-screen flex-col items-center justify-start bg-transparent pt-2.5"
       >
         <IslandShell
           shellRef={shellRef}
@@ -2164,6 +2194,7 @@ export const App: React.FC = () => {
           collapsedVariant={collapsedVariant}
           visualStage={visualStage}
           isDraggingWindow={isDraggingWindow}
+          isDragSnapPreview={isDragSnapPreview}
           guideOpen={guideOpen}
           mediaFullLyricsOpen={mediaFullLyricsOpen}
           mediaMixerOpen={mediaMixerOpen}
@@ -2221,6 +2252,14 @@ export const App: React.FC = () => {
           expandedContent={renderExpandedContent()}
           expandedFooter={renderExpandedFooter()}
         />
+        {isDraggingWindow && isDragSnapPreview && (
+          <div
+            data-testid="drag-snap-hint"
+            className="pointer-events-none mt-1.5 rounded-full border border-sky-500/40 bg-[var(--pi-card-bg-strong)] px-2.5 py-0.5 text-[10.5px] font-semibold text-[var(--pi-text-primary)] shadow-sm backdrop-blur-md"
+          >
+            放開以置頂置中
+          </div>
+        )}
       </main>
     </MotionConfig>
   )

@@ -880,54 +880,144 @@ test.describe('PureIsland 第六輪進階體驗端對端與雙主題視覺截圖
         return { x: pos.x, y: pos.y }
       })
 
-      // 在收合態膠囊上按住左鍵拖動（位移 > 6px）：確認視窗實際移動且放開後嚴禁誤觸點擊展開
-      const collapsedBox = await shell.boundingBox()
-      expect(collapsedBox).not.toBeNull()
-      const startX = collapsedBox!.x + collapsedBox!.width / 2
-      const startY = collapsedBox!.y + collapsedBox!.height / 2
-      await page.mouse.move(startX, startY)
-      await page.mouse.down()
-      await page.mouse.move(startX + 95, startY + 85, { steps: 3 })
-      await page.mouse.up()
-      await page.waitForTimeout(320)
-
-      // 防誤觸驗證：拖動放開後必須維持 collapsed，不可意外展開
-      await expect(shell).toHaveAttribute('data-mode', 'collapsed')
-      const afterCollapsedDrag = await page.evaluate(async () =>
-        (window as unknown as PureIslandWindow).pureIsland.window.getPosition()
-      )
-      expect(afterCollapsedDrag.isCustom).toBe(true)
-      expect(
-        Math.hypot(
-          afterCollapsedDrag.x - initialTopCenterPos.x,
-          afterCollapsedDrag.y - initialTopCenterPos.y
+      // 暫時以合成 OS 游標座標驅動主程序 screen.getCursorScreenPoint()，驗證單一 DIP 基準錨點拖動與磁吸遲滯
+      const setFakeCursor = async (x: number, y: number): Promise<void> => {
+        await first.app.evaluate(
+          ({ screen }, pt) => {
+            const g = globalThis as unknown as {
+              __piOrigGetCursor?: () => { x: number; y: number }
+              __piFakeCursor?: { x: number; y: number }
+            }
+            if (!g.__piOrigGetCursor) {
+              g.__piOrigGetCursor = screen.getCursorScreenPoint.bind(screen)
+            }
+            g.__piFakeCursor = { x: Math.round(pt.x), y: Math.round(pt.y) }
+            screen.getCursorScreenPoint = () => ({ ...(g.__piFakeCursor ?? { x: 0, y: 0 }) })
+          },
+          { x, y }
         )
-      ).toBeGreaterThan(40)
+      }
 
-      // 再驗證「展開態頂部空白列」拖動把手亦可流暢拖移視窗
-      await shell.click()
-      await waitForSpringSettle(page)
-      await expect(shell).toHaveAttribute('data-mode', 'expanded')
-      await page.locator('[data-testid="pin-button"]').click()
+      try {
+        // 1) 在收合態膠囊上按住左鍵拖動（位移 > 6px）：確認視窗實際移動且放開後嚴禁誤觸點擊展開
+        const collapsedBox = await shell.boundingBox()
+        expect(collapsedBox).not.toBeNull()
+        const startX = collapsedBox!.x + collapsedBox!.width / 2
+        const startY = collapsedBox!.y + collapsedBox!.height / 2
+        await setFakeCursor(initialTopCenterPos.x + 280, initialTopCenterPos.y + 28)
+        await page.mouse.move(startX, startY)
+        await page.mouse.down()
+        await page.mouse.move(startX + 10, startY + 10)
+        await page.waitForTimeout(50)
+        // 先測起手從頂端正中央往外拉 18px，確認不會被前 36px 死黏在原點
+        await setFakeCursor(initialTopCenterPos.x + 280 + 18, initialTopCenterPos.y + 28)
+        await page.mouse.move(startX + 18, startY)
+        await page.waitForTimeout(60)
+        const pullAwayPos = await page.evaluate(async () =>
+          (window as unknown as PureIslandWindow).pureIsland.window.getPosition()
+        )
+        expect(Math.abs(pullAwayPos.x - (initialTopCenterPos.x + 18))).toBeLessThanOrEqual(2)
 
-      const dragHandleBox = await page.locator('[data-testid="expanded-drag-handle"]').boundingBox()
-      expect(dragHandleBox).not.toBeNull()
-      const hx = dragHandleBox!.x + dragHandleBox!.width / 2
-      const hy = dragHandleBox!.y + dragHandleBox!.height / 2
-      await page.mouse.move(hx, hy)
-      await page.mouse.down()
-      await page.mouse.move(hx + 36, hy + 28, { steps: 2 })
-      await page.mouse.up()
-      await page.waitForTimeout(320)
+        await setFakeCursor(initialTopCenterPos.x + 280 + 95, initialTopCenterPos.y + 28 + 85)
+        await page.mouse.move(startX + 95, startY + 85, { steps: 3 })
+        await page.waitForTimeout(80)
+        await page.mouse.up()
+        await page.waitForTimeout(420)
 
-      const afterExpandedDrag = await page.evaluate(async () =>
-        (window as unknown as PureIslandWindow).pureIsland.window.getPosition()
-      )
-      expect(afterExpandedDrag.isCustom).toBe(true)
-      expect(
-        afterExpandedDrag.x !== afterCollapsedDrag.x || afterExpandedDrag.y !== afterCollapsedDrag.y
-      ).toBe(true)
-      savedDraggedPos = { x: afterExpandedDrag.x, y: afterExpandedDrag.y }
+        // 防誤觸驗證：拖動放開後必須維持 collapsed，不可意外展開
+        await expect(shell).toHaveAttribute('data-mode', 'collapsed')
+        const afterCollapsedDrag = await page.evaluate(async () =>
+          (window as unknown as PureIslandWindow).pureIsland.window.getPosition()
+        )
+        expect(afterCollapsedDrag.isCustom).toBe(true)
+        expect(
+          Math.hypot(
+            afterCollapsedDrag.x - initialTopCenterPos.x,
+            afterCollapsedDrag.y - initialTopCenterPos.y
+          )
+        ).toBeGreaterThan(40)
+
+        // 2) 再驗證「展開態頂部空白列」拖動把手亦可流暢拖移視窗
+        await shell.click()
+        await waitForSpringSettle(page)
+        await expect(shell).toHaveAttribute('data-mode', 'expanded')
+        await page.locator('[data-testid="pin-button"]').click()
+
+        const dragHandleBox = await page.locator('[data-testid="expanded-drag-handle"]').boundingBox()
+        expect(dragHandleBox).not.toBeNull()
+        const hx = dragHandleBox!.x + dragHandleBox!.width / 2
+        const hy = dragHandleBox!.y + dragHandleBox!.height / 2
+        await setFakeCursor(afterCollapsedDrag.x + 280, afterCollapsedDrag.y + 18)
+        await page.mouse.move(hx, hy)
+        await page.mouse.down()
+        await page.mouse.move(hx + 10, hy + 8)
+        await page.waitForTimeout(50)
+        await setFakeCursor(afterCollapsedDrag.x + 280 + 36, afterCollapsedDrag.y + 18 + 28)
+        await page.mouse.move(hx + 36, hy + 28, { steps: 2 })
+        await page.waitForTimeout(80)
+        await page.mouse.up()
+        await page.waitForTimeout(320)
+
+        const afterExpandedDrag = await page.evaluate(async () =>
+          (window as unknown as PureIslandWindow).pureIsland.window.getPosition()
+        )
+        expect(afterExpandedDrag.isCustom).toBe(true)
+        expect(
+          afterExpandedDrag.x !== afterCollapsedDrag.x || afterExpandedDrag.y !== afterCollapsedDrag.y
+        ).toBe(true)
+        savedDraggedPos = { x: afterExpandedDrag.x, y: afterExpandedDrag.y }
+
+        // 3) 驗證磁吸歸位：拖回頂端正中央寬鬆矩形磁吸帶內（偏左 65px、偏下 40px）放開，確認提示與自動歸位
+        await setFakeCursor(afterExpandedDrag.x + 280, afterExpandedDrag.y + 18)
+        await page.mouse.move(hx, hy)
+        await page.mouse.down()
+        await page.mouse.move(hx - 10, hy - 10)
+        await page.waitForTimeout(50)
+        await setFakeCursor(initialTopCenterPos.x + 280 - 65, initialTopCenterPos.y + 18 + 40)
+        await page.mouse.move(hx - 20, hy - 20, { steps: 2 })
+        await page.waitForTimeout(80)
+        await expect(shell).toHaveAttribute('data-drag-snap-preview', 'true')
+        await page.mouse.up()
+        await page.waitForTimeout(260)
+
+        const snappedBack = await page.evaluate(async () =>
+          (window as unknown as PureIslandWindow).pureIsland.window.getPosition()
+        )
+        expect(snappedBack.snappedToTopCenter).toBe(true)
+        expect(snappedBack.isCustom).toBe(false)
+        expect(Math.abs(snappedBack.x - initialTopCenterPos.x)).toBeLessThanOrEqual(2)
+        expect(Math.abs(snappedBack.y - initialTopCenterPos.y)).toBeLessThanOrEqual(2)
+
+        // 再次從頂端正中央往外拖至 savedDraggedPos 留待階段 B 重啟持久化驗證
+        await setFakeCursor(snappedBack.x + 280, snappedBack.y + 18)
+        await page.mouse.move(hx, hy)
+        await page.mouse.down()
+        await page.mouse.move(hx + 10, hy + 10)
+        await page.waitForTimeout(50)
+        await setFakeCursor(savedDraggedPos.x + 280, savedDraggedPos.y + 18)
+        await page.mouse.move(hx + 40, hy + 40, { steps: 2 })
+        await page.waitForTimeout(80)
+        await page.mouse.up()
+        await page.waitForTimeout(260)
+
+        const reDragged = await page.evaluate(async () =>
+          (window as unknown as PureIslandWindow).pureIsland.window.getPosition()
+        )
+        expect(reDragged.isCustom).toBe(true)
+        savedDraggedPos = { x: reDragged.x, y: reDragged.y }
+      } finally {
+        await first.app.evaluate(({ screen }) => {
+          const g = globalThis as unknown as {
+            __piOrigGetCursor?: () => { x: number; y: number }
+            __piFakeCursor?: { x: number; y: number }
+          }
+          if (g.__piOrigGetCursor) {
+            screen.getCursorScreenPoint = g.__piOrigGetCursor
+            delete g.__piOrigGetCursor
+          }
+          delete g.__piFakeCursor
+        })
+      }
 
       expect(first.consoleErrors, '渲染層不應出現 console.error').toEqual([])
       expect(first.pageErrors, '不應出現未捕獲 pageerror').toEqual([])

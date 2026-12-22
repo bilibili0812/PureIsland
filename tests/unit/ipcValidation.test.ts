@@ -101,10 +101,18 @@ describe('IPC 通道 zod 參數驗證器', () => {
     expect(
       parseIpcPayload(
         IPC_VALIDATION_SCHEMAS[IPC_CHANNELS.WINDOW_DRAG_MOVE],
-        { deltaX: 48, deltaY: 32 },
+        undefined,
         IPC_CHANNELS.WINDOW_DRAG_MOVE
       )
-    ).toEqual({ deltaX: 48, deltaY: 32 })
+    ).toBeUndefined()
+
+    expect(
+      parseIpcPayload(
+        IPC_VALIDATION_SCHEMAS[IPC_CHANNELS.WINDOW_DRAG_MOVE],
+        {},
+        IPC_CHANNELS.WINDOW_DRAG_MOVE
+      )
+    ).toEqual({})
 
     expect(
       parseIpcPayload(

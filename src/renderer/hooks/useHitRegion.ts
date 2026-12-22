@@ -1,41 +1,28 @@
 import { useEffect, useRef, type RefObject } from 'react'
 import type { HitRect, IslandMode, IslandTab } from '@shared/types'
 
-const COLLAPSED_BUFFER_PX = 2
-const EXPANDED_BUFFER_PX = 0
 const ANIMATION_TRACK_DURATION_MS = 520
 
 interface UseHitRegionOptions {
   targetRef: RefObject<HTMLElement | null>
   mode: IslandMode
   activeTab: IslandTab
-  isDragOver: boolean
-  isDraggingWindow?: boolean
   layoutKey?: string
 }
 
 /**
- * 像素級點擊穿透邊界追蹤：
- * - 追蹤膠囊實際渲染出的 DOM 外框（getBoundingClientRect），即時同步給主程序。
- * - 即使在展開動畫過渡期間或輸入聚焦鎖定狀態下，膠囊外的透明留白區仍 100% 啟用穿透，
- *   確保絕不誤攔截底層視窗（如最大化瀏覽器分頁列）的點擊。
+ * 像素級點擊穿透邊界追蹤（零渲染層全域滑鼠監聽）：
+ * - 僅追蹤膠囊實際渲染出的 DOM 外框（getBoundingClientRect），即時同步給主程序。
+ * - 點擊穿透與懸停狀態切換皆由主程序單一低負載定時器（50ms）配合 screen.getCursorScreenPoint()
+ *   判定並去重呼叫 win.setIgnoreMouseEvents(boolean)，徹底移除 { forward: true } 常駐轉發勾子。
  */
 export function useHitRegion({
   targetRef,
   mode,
   activeTab,
-  isDragOver,
-  isDraggingWindow = false,
   layoutKey = ''
 }: UseHitRegionOptions): void {
-  const lastIgnoreRef = useRef<boolean | null>(null)
   const lastRectRef = useRef<HitRect | null>(null)
-  const isDragOverRef = useRef(isDragOver)
-  const isDraggingWindowRef = useRef(isDraggingWindow)
-  const modeRef = useRef(mode)
-  isDragOverRef.current = isDragOver
-  isDraggingWindowRef.current = isDraggingWindow
-  modeRef.current = mode
 
   useEffect(() => {
     const syncRect = (): HitRect | null => {
@@ -94,48 +81,4 @@ export function useHitRegion({
       observer?.disconnect()
     }
   }, [targetRef, mode, activeTab, layoutKey])
-
-  useEffect(() => {
-    const applyIgnore = (ignore: boolean): void => {
-      if (lastIgnoreRef.current === ignore) return
-      lastIgnoreRef.current = ignore
-      void window.pureIsland?.window.setIgnoreMouseEvents(ignore)
-    }
-
-    const isPointInside = (clientX: number, clientY: number): boolean => {
-      const el = targetRef.current
-      if (!el) return false
-      const rect = el.getBoundingClientRect()
-      const pad = modeRef.current === 'collapsed' ? COLLAPSED_BUFFER_PX : EXPANDED_BUFFER_PX
-      return (
-        clientX >= rect.left - pad &&
-        clientX <= rect.right + pad &&
-        clientY >= rect.top - pad &&
-        clientY <= rect.bottom + pad
-      )
-    }
-
-    const handleMouseMove = (event: MouseEvent): void => {
-      if (isDragOverRef.current || isDraggingWindowRef.current) {
-        applyIgnore(false)
-        return
-      }
-      const inside = isPointInside(event.clientX, event.clientY)
-      applyIgnore(!inside)
-    }
-
-    const handleWindowLeave = (): void => {
-      if (!isDragOverRef.current && !isDraggingWindowRef.current) {
-        applyIgnore(true)
-      }
-    }
-
-    window.addEventListener('mousemove', handleMouseMove, { passive: true })
-    document.addEventListener('mouseleave', handleWindowLeave)
-
-    return () => {
-      window.removeEventListener('mousemove', handleMouseMove)
-      document.removeEventListener('mouseleave', handleWindowLeave)
-    }
-  }, [targetRef])
 }

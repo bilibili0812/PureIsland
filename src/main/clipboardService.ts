@@ -6,10 +6,29 @@ import { isValidHttpUrl } from '@shared/formatters'
 import type { ClipboardSuggestion, ShelfItem } from '@shared/types'
 import type { ShelfService } from './shelfService'
 
-const POLL_INTERVAL_MS = 750
+const POLL_INTERVAL_MS = 1000
 const SUGGESTION_TTL_MS = 10_000
 const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024
 const MIN_SUGGEST_TEXT_LENGTH = 20
+const FAST_SAMPLE_SLICE_BYTES = 64 * 1024
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+function computeFastBufferSignature(prefix: string, buf: Buffer): string {
+  const hash = createHash('sha256')
+  hash.update(prefix)
+  hash.update(':')
+  hash.update(String(buf.length))
+  hash.update(':')
+  if (buf.length <= FAST_SAMPLE_SLICE_BYTES * 3) {
+    hash.update(buf)
+  } else {
+    hash.update(buf.subarray(0, FAST_SAMPLE_SLICE_BYTES))
+    const mid = Math.floor(buf.length / 2) - Math.floor(FAST_SAMPLE_SLICE_BYTES / 2)
+    hash.update(buf.subarray(mid, mid + FAST_SAMPLE_SLICE_BYTES))
+    hash.update(buf.subarray(buf.length - FAST_SAMPLE_SLICE_BYTES))
+  }
+  return hash.digest('hex')
+}
 
 /**
  * 剪貼簿去重與自我複製排除引擎（純類別，供單元測試直接驗證）
@@ -84,8 +103,13 @@ export class ClipboardService {
   private readonly deduplicator = new ClipboardDeduplicator()
 
   private enabled: boolean
+  private paused = false
   private pollTimer: NodeJS.Timeout | null = null
   private pending: PendingCapture | null = null
+  private lastImageFastKey: string | null = null
+  private hasNativeSequence = false
+  private latestSequence = -1
+  private lastPolledSequence = -1
 
   constructor(options: ClipboardServiceOptions) {
     this.capturesDir = join(options.userDataDir, 'clipboard-captures')
@@ -96,7 +120,7 @@ export class ClipboardService {
 
   public start(): void {
     this.seedInitialClipboard()
-    if (this.enabled) {
+    if (this.enabled && !this.paused) {
       this.startPolling()
     }
   }
@@ -105,10 +129,41 @@ export class ClipboardService {
     this.enabled = enabled
     if (enabled) {
       this.seedInitialClipboard()
-      this.startPolling()
+      if (!this.paused) {
+        this.startPolling()
+      }
     } else {
       this.stopPolling()
       this.pending = null
+      this.lastImageFastKey = null
+    }
+  }
+
+  public setPaused(paused: boolean): void {
+    if (this.paused === paused) return
+    this.paused = paused
+    if (paused) {
+      this.stopPolling()
+    } else if (this.enabled) {
+      this.startPolling()
+    }
+  }
+
+  /**
+   * 接收原生橋接回報的 Win32 GetClipboardSequenceNumber：
+   * 序號未變動時完全跳過剪貼簿讀取，避免與其他軟體爭搶剪貼簿或重複編碼大型圖片。
+   */
+  public notifyNativeSequence(seq: number): void {
+    if (!Number.isFinite(seq) || seq < 0) return
+    if (!this.hasNativeSequence) {
+      this.hasNativeSequence = true
+      this.latestSequence = seq
+      this.lastPolledSequence = seq
+      return
+    }
+    this.latestSequence = seq
+    if (this.enabled && !this.paused && seq !== this.lastPolledSequence) {
+      this.pollOnce()
     }
   }
 
@@ -154,6 +209,39 @@ export class ClipboardService {
   public destroy(): void {
     this.stopPolling()
     this.pending = null
+    this.lastImageFastKey = null
+  }
+
+  private readRawImageSnapshot(): { fastKey: string; rawPng: Buffer | null; size: { width: number; height: number } | null } | null {
+    // 優先讀取原始 PNG 位元組（無解碼／無重壓縮，7.7MB 僅需約 4ms，遠快於 readImage()+toPNG() 的 1.2 秒）
+    const rawPng = clipboard.readBuffer('PNG')
+    if (rawPng.length > 0 && rawPng.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
+      if (rawPng.length >= 8 && rawPng.subarray(0, 8).equals(PNG_SIGNATURE)) {
+        return {
+          fastKey: computeFastBufferSignature('png-raw', rawPng),
+          rawPng,
+          size: null
+        }
+      }
+    }
+    if (rawPng.length > MAX_CLIPBOARD_IMAGE_BYTES) {
+      return {
+        fastKey: computeFastBufferSignature('png-oversized', rawPng),
+        rawPng: null,
+        size: null
+      }
+    }
+
+    // 退回點陣圖快速特徵（僅雜湊尺寸＋頭中尾區段，絕不在未變更圖片上呼叫耗時的 toPNG()）
+    const img = clipboard.readImage()
+    if (img.isEmpty()) return null
+    const size = img.getSize()
+    const bitmap = img.getBitmap()
+    return {
+      fastKey: computeFastBufferSignature(`bmp:${size.width}x${size.height}`, bitmap),
+      rawPng: null,
+      size
+    }
   }
 
   private seedInitialClipboard(): void {
@@ -161,13 +249,13 @@ export class ClipboardService {
       const formats = clipboard.availableFormats()
       const hasImage = formats.some((f) => f.startsWith('image/'))
       if (hasImage) {
-        const img = clipboard.readImage()
-        if (!img.isEmpty()) {
-          const png = img.toPNG()
-          if (png.length > 0 && png.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
-            this.deduplicator.seed(ClipboardDeduplicator.hashBuffer(png))
-            return
+        const snap = this.readRawImageSnapshot()
+        if (snap) {
+          this.lastImageFastKey = snap.fastKey
+          if (snap.rawPng) {
+            this.deduplicator.seed(ClipboardDeduplicator.hashBuffer(snap.rawPng))
           }
+          return
         }
       }
       const text = clipboard.readText().trim()
@@ -194,10 +282,18 @@ export class ClipboardService {
   }
 
   private pollOnce(): void {
-    if (!this.enabled) return
+    if (!this.enabled || this.paused) return
 
     if (this.pending && Date.now() > this.pending.expiresAt) {
       this.pending = null
+    }
+
+    // 若原生橋接已提供 Win32 GetClipboardSequenceNumber 且序號未變，零成本直接返回
+    if (this.hasNativeSequence && this.latestSequence === this.lastPolledSequence) {
+      return
+    }
+    if (this.hasNativeSequence) {
+      this.lastPolledSequence = this.latestSequence
     }
 
     let formats: string[]
@@ -206,44 +302,87 @@ export class ClipboardService {
     } catch {
       return
     }
-    if (formats.length === 0) return
+    if (formats.length === 0) {
+      this.lastImageFastKey = null
+      return
+    }
 
-    // 1. 優先檢查新截圖／圖片
+    // 1. 優先檢查新截圖／圖片（嚴禁對未變動圖片重複呼叫 toPNG() 阻塞主執行緒）
     if (formats.some((f) => f.startsWith('image/'))) {
       try {
-        const img = clipboard.readImage()
-        if (!img.isEmpty()) {
-          const png = img.toPNG()
-          if (png.length > 0 && png.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
-            const fp = ClipboardDeduplicator.hashBuffer(png)
-            if (this.deduplicator.shouldNotify(fp)) {
-              const size = img.getSize()
-              const previewThumb = nativeImage
-                .createFromBuffer(png)
-                .resize({ width: 72, quality: 'good' })
-                .toDataURL()
-              const suggestion: ClipboardSuggestion = {
-                id: randomUUID(),
-                kind: 'image',
-                title: '偵測到新截圖 · 點擊固定至暫存架',
-                previewText: `${size.width}×${size.height} 圖片`,
-                thumbnailDataUrl: previewThumb,
-                createdAt: Date.now()
-              }
-              this.pending = {
-                suggestion,
-                imagePng: png,
-                expiresAt: Date.now() + SUGGESTION_TTL_MS
-              }
-              this.onSuggestion(suggestion)
-            }
-            return
-          }
+        const snap = this.readRawImageSnapshot()
+        if (!snap) {
+          this.lastImageFastKey = null
+          return
         }
+        if (snap.fastKey === this.lastImageFastKey) {
+          return
+        }
+        this.lastImageFastKey = snap.fastKey
+
+        let png: Buffer
+        let size: { width: number; height: number }
+        if (snap.rawPng) {
+          png = snap.rawPng
+          const parsedImg = nativeImage.createFromBuffer(png)
+          if (parsedImg.isEmpty()) return
+          size = parsedImg.getSize()
+          const fp = ClipboardDeduplicator.hashBuffer(png)
+          if (!this.deduplicator.shouldNotify(fp)) return
+          const previewThumb = parsedImg.resize({ width: 72, quality: 'good' }).toDataURL()
+          const suggestion: ClipboardSuggestion = {
+            id: randomUUID(),
+            kind: 'image',
+            title: '偵測到新截圖 · 點擊固定至暫存架',
+            previewText: `${size.width}×${size.height} 圖片`,
+            thumbnailDataUrl: previewThumb,
+            createdAt: Date.now()
+          }
+          this.pending = {
+            suggestion,
+            imagePng: png,
+            expiresAt: Date.now() + SUGGESTION_TTL_MS
+          }
+          this.onSuggestion(suggestion)
+          return
+        }
+
+        if (!snap.size) {
+          // 超過大小上限之圖片已記錄快速特徵，直接跳過
+          return
+        }
+        const img = clipboard.readImage()
+        if (img.isEmpty()) return
+        png = img.toPNG()
+        if (png.length === 0 || png.length > MAX_CLIPBOARD_IMAGE_BYTES) return
+        const fp = ClipboardDeduplicator.hashBuffer(png)
+        if (!this.deduplicator.shouldNotify(fp)) return
+        size = img.getSize()
+        const previewThumb = nativeImage
+          .createFromBuffer(png)
+          .resize({ width: 72, quality: 'good' })
+          .toDataURL()
+        const suggestion: ClipboardSuggestion = {
+          id: randomUUID(),
+          kind: 'image',
+          title: '偵測到新截圖 · 點擊固定至暫存架',
+          previewText: `${size.width}×${size.height} 圖片`,
+          thumbnailDataUrl: previewThumb,
+          createdAt: Date.now()
+        }
+        this.pending = {
+          suggestion,
+          imagePng: png,
+          expiresAt: Date.now() + SUGGESTION_TTL_MS
+        }
+        this.onSuggestion(suggestion)
+        return
       } catch {
         return
       }
     }
+
+    this.lastImageFastKey = null
 
     // 2. 檢查文字或網址片段
     if (formats.some((f) => f.startsWith('text/'))) {

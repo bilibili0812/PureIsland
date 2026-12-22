@@ -104,22 +104,13 @@ export const CustomWindowPositionSchema = z.object({
 })
 export type CustomWindowPosition = z.infer<typeof CustomWindowPositionSchema>
 
-export const WindowDragStartInputSchema = z.object({
-  screenX: z.number().finite(),
-  screenY: z.number().finite()
-})
+export const WindowDragStartInputSchema = z.object({}).optional()
 export type WindowDragStartInput = z.infer<typeof WindowDragStartInputSchema>
 
-export const WindowDragMoveInputSchema = z.object({
-  deltaX: z.number().finite(),
-  deltaY: z.number().finite()
-})
+export const WindowDragMoveInputSchema = z.object({}).optional()
 export type WindowDragMoveInput = z.infer<typeof WindowDragMoveInputSchema>
 
-export const WindowDragEndInputSchema = z.object({
-  deltaX: z.number().finite(),
-  deltaY: z.number().finite()
-})
+export const WindowDragEndInputSchema = z.object({}).optional()
 export type WindowDragEndInput = z.infer<typeof WindowDragEndInputSchema>
 
 export const WindowPositionStateSchema = z.object({
@@ -460,6 +451,11 @@ export const MediaControlActionSchema = z.enum([
 ])
 export type MediaControlAction = z.infer<typeof MediaControlActionSchema>
 
+export const MediaSetSpectrumActiveInputSchema = z.object({
+  active: z.boolean()
+})
+export type MediaSetSpectrumActiveInput = z.infer<typeof MediaSetSpectrumActiveInputSchema>
+
 export const MediaControlInputSchema = z
   .object({
     action: MediaControlActionSchema,
@@ -594,6 +590,10 @@ export const BridgeInboundMessageSchema = z.discriminatedUnion('type', [
     gpuTempC: z.number().finite().nullable().optional(),
     gpuLoadPercent: z.number().finite().nullable().optional(),
     timestamp: z.number().optional()
+  }),
+  z.object({
+    type: z.literal('clipboard-seq'),
+    seq: z.number().int().nonnegative()
   }),
   z.object({
     type: z.literal('heartbeat'),
@@ -1313,8 +1313,12 @@ export interface IslandCommandEvent {
     | 'mic-hud'
     | 'drag-approach-enter'
     | 'drag-approach-leave'
+    | 'drag-snap-preview'
+    | 'cursor-hover'
   tab?: IslandTab
   micMuted?: boolean
+  hovered?: boolean
+  snapActive?: boolean
 }
 
 export interface SettingsUpdateResult {
@@ -1338,6 +1342,7 @@ export const IPC_CHANNELS = {
   WINDOW_SET_IGNORE_MOUSE: 'window:set-ignore-mouse',
   WINDOW_GET_DISPLAYS: 'window:get-displays',
   WINDOW_GET_POSITION: 'window:get-position',
+  WINDOW_DRAG_PREPARE: 'window:drag-prepare',
   WINDOW_DRAG_START: 'window:drag-start',
   WINDOW_DRAG_MOVE: 'window:drag-move',
   WINDOW_DRAG_END: 'window:drag-end',
@@ -1355,6 +1360,7 @@ export const IPC_CHANNELS = {
   MEDIA_GET_STATE: 'media:get-state',
   MEDIA_CONTROL: 'media:control',
   MEDIA_SELECT_SESSION: 'media:select-session',
+  MEDIA_SET_SPECTRUM_ACTIVE: 'media:set-spectrum-active',
   MEDIA_RECONNECT: 'media:reconnect',
   MEDIA_STATE_UPDATED: 'media:state-updated',
   LYRICS_GET_STATE: 'lyrics:get-state',

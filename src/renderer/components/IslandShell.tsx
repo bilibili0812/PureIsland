@@ -58,6 +58,7 @@ interface IslandShellProps {
   collapsedVariant: CollapsedVariant
   visualStage: CollapsedVisualStageResult
   isDraggingWindow: boolean
+  isDragSnapPreview?: boolean
   guideOpen: boolean
   mediaFullLyricsOpen: boolean
   mediaMixerOpen: boolean
@@ -106,6 +107,7 @@ export const IslandShell: React.FC<IslandShellProps> = ({
   collapsedVariant,
   visualStage,
   isDraggingWindow,
+  isDragSnapPreview = false,
   guideOpen,
   mediaFullLyricsOpen,
   mediaMixerOpen,
@@ -255,26 +257,35 @@ export const IslandShell: React.FC<IslandShellProps> = ({
   const darkBaseAlpha = Math.max(0.62, Math.min(0.96, settings.glassOpacity - 0.04))
   const darkTopAlpha = Math.min(0.98, darkBaseAlpha + 0.05)
 
+  const isSnapGlow = isDraggingWindow && isDragSnapPreview
   const glassStyle: React.CSSProperties = isDark
     ? {
         backgroundColor: `rgba(18, 22, 30, ${darkBaseAlpha})`,
         backgroundImage: `linear-gradient(180deg, rgba(26, 32, 44, ${darkTopAlpha}) 0%, rgba(18, 22, 30, ${darkBaseAlpha}) 100%)`,
         backdropFilter: `blur(${settings.glassBlurPx}px) saturate(185%)`,
         WebkitBackdropFilter: `blur(${settings.glassBlurPx}px) saturate(185%)`,
-        border: '1px solid rgba(255, 255, 255, 0.14)',
-        boxShadow: pulsing
-          ? '0 0 0 3px rgba(56, 189, 248, 0.36), 0 22px 48px -10px rgba(14, 165, 233, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18)'
-          : '0 22px 48px -12px rgba(0, 0, 0, 0.54), 0 8px 20px -6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.15)'
+        border: isSnapGlow
+          ? '1px solid rgba(56, 189, 248, 0.72)'
+          : '1px solid rgba(255, 255, 255, 0.14)',
+        boxShadow: isSnapGlow
+          ? '0 0 0 3px rgba(56, 189, 248, 0.34), 0 22px 48px -10px rgba(14, 165, 233, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18)'
+          : pulsing
+            ? '0 0 0 3px rgba(56, 189, 248, 0.36), 0 22px 48px -10px rgba(14, 165, 233, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18)'
+            : '0 22px 48px -12px rgba(0, 0, 0, 0.54), 0 8px 20px -6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.15)'
       }
     : {
         backgroundColor: `rgba(255, 255, 255, ${settings.glassOpacity})`,
         backgroundImage: `linear-gradient(180deg, rgba(255, 255, 255, ${lightTopAlpha}) 0%, rgba(248, 250, 252, ${settings.glassOpacity}) 100%)`,
         backdropFilter: `blur(${settings.glassBlurPx}px) saturate(185%)`,
         WebkitBackdropFilter: `blur(${settings.glassBlurPx}px) saturate(185%)`,
-        border: '1px solid rgba(15, 23, 42, 0.085)',
-        boxShadow: pulsing
+        border: isSnapGlow
+          ? '1px solid rgba(14, 165, 233, 0.65)'
+          : '1px solid rgba(15, 23, 42, 0.085)',
+        boxShadow: isSnapGlow
           ? '0 0 0 3px rgba(14, 165, 233, 0.28), 0 20px 44px -10px rgba(14, 165, 233, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.98)'
-          : '0 20px 44px -12px rgba(15, 23, 42, 0.14), 0 6px 16px -4px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
+          : pulsing
+            ? '0 0 0 3px rgba(14, 165, 233, 0.28), 0 20px 44px -10px rgba(14, 165, 233, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.98)'
+            : '0 20px 44px -12px rgba(15, 23, 42, 0.14), 0 6px 16px -4px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
       }
 
   const ThemeIcon =
@@ -297,6 +308,7 @@ export const IslandShell: React.FC<IslandShellProps> = ({
       data-collapsed-variant={collapsedVariant}
       data-visual-stage={visualStage.stage}
       data-dragging-window={String(isDraggingWindow)}
+      data-drag-snap-preview={String(isSnapGlow)}
       data-pinned={String(pinned)}
       data-pulsing={String(pulsing)}
       initial={false}
@@ -305,16 +317,18 @@ export const IslandShell: React.FC<IslandShellProps> = ({
         height: targetDimensions.height,
         borderRadius: targetDimensions.borderRadius,
         opacity: visualStage.opacity,
-        scale: pulsing ? [1, 1.016, 1] : visualStage.scale
+        scale: isDraggingWindow ? 1 : pulsing ? [1, 1.016, 1] : visualStage.scale
       }}
       transition={{
-        width: ISLAND_SPRING,
-        height: ISLAND_SPRING,
-        borderRadius: ISLAND_SPRING,
+        width: isDraggingWindow ? { duration: 0 } : ISLAND_SPRING,
+        height: isDraggingWindow ? { duration: 0 } : ISLAND_SPRING,
+        borderRadius: isDraggingWindow ? { duration: 0 } : ISLAND_SPRING,
         opacity: { duration: HOVER_SOLID_TRANSITION_MS / 1000, ease: 'easeOut' },
-        scale: pulsing
-          ? { repeat: Infinity, duration: 1.15, ease: 'easeInOut' }
-          : { duration: HOVER_SOLID_TRANSITION_MS / 1000, ease: 'easeOut' }
+        scale: isDraggingWindow
+          ? { duration: 0 }
+          : pulsing
+            ? { repeat: Infinity, duration: 1.15, ease: 'easeInOut' }
+            : { duration: HOVER_SOLID_TRANSITION_MS / 1000, ease: 'easeOut' }
       }}
       style={glassStyle}
       onPointerEnter={onPointerEnter}

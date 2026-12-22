@@ -594,6 +594,7 @@ class AudioControlWorker(threading.Thread):
                 elif cmd_type == "audio-refresh":
                     self._emit_sessions()
                     self._emit_output_devices()
+                    mic_ep = None
                     mic_ep, mic_name = self._acquire_mic_volume()
                     self._emit_mic(mic_ep, mic_name)
 
@@ -624,6 +625,8 @@ class AudioControlWorker(threading.Thread):
                 mic_ep = None
 
         if comtypes_mod is not None:
+            speaker_ep = None
+            mic_ep = None
             try:
                 comtypes_mod.CoUninitialize()
             except Exception:
@@ -650,6 +653,10 @@ class FullscreenWatcher(threading.Thread):
         super().__init__(daemon=True, name="FullscreenWatcher")
         self._stop = stop_event
         self._last_tuple: Optional[tuple[bool, str, str]] = None
+        self._last_clipboard_seq: Optional[int] = None
+        self._cached_hwnd: int = 0
+        self._cached_pid: int = 0
+        self._cached_proc_name: str = ""
         self._psutil: Any = None
         try:
             import psutil  # type: ignore
@@ -657,6 +664,29 @@ class FullscreenWatcher(threading.Thread):
             self._psutil = psutil
         except Exception:
             pass
+        self._init_win32()
+
+    def _init_win32(self) -> None:
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetClassNameW.argtypes = [wintypes.HWND, c_wchar_p, c_int]
+        user32.GetClassNameW.restype = c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, c_wchar_p, c_int]
+        user32.GetWindowTextW.restype = c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetWindowRect.argtypes = [wintypes.HWND, POINTER(RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, POINTER(MONITORINFO)]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.GetClipboardSequenceNumber.argtypes = []
+        user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+        shell32.SHQueryUserNotificationState.argtypes = [POINTER(wintypes.DWORD)]
+        shell32.SHQueryUserNotificationState.restype = HRESULT
 
     def _inspect_foreground(self) -> tuple[bool, str, str]:
         user32 = ctypes.windll.user32
@@ -664,11 +694,12 @@ class FullscreenWatcher(threading.Thread):
 
         # 1. 取得前景視窗、類別名、標題與行程名稱
         hwnd = user32.GetForegroundWindow()
+        hwnd_int = int(hwnd) if hwnd else 0
         proc_name = ""
         win_title = ""
         rect_is_fullscreen = False
 
-        if hwnd:
+        if hwnd_int:
             class_buf = ctypes.create_unicode_buffer(128)
             user32.GetClassNameW(hwnd, class_buf, 128)
             cls_name = class_buf.value
@@ -679,13 +710,24 @@ class FullscreenWatcher(threading.Thread):
 
             pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, byref(pid))
-            if pid.value and pid.value != os.getpid() and self._psutil is not None:
-                try:
-                    proc_name = self._psutil.Process(pid.value).name()
-                except Exception:
-                    proc_name = ""
+            pid_val = int(pid.value)
+            if pid_val and pid_val != os.getpid() and self._psutil is not None:
+                if hwnd_int == self._cached_hwnd and pid_val == self._cached_pid:
+                    proc_name = self._cached_proc_name
+                else:
+                    try:
+                        proc_name = self._psutil.Process(pid_val).name()
+                    except Exception:
+                        proc_name = ""
+                    self._cached_hwnd = hwnd_int
+                    self._cached_pid = pid_val
+                    self._cached_proc_name = proc_name
+            else:
+                self._cached_hwnd = 0
+                self._cached_pid = 0
+                self._cached_proc_name = ""
 
-            if cls_name not in IGNORED_SHELL_CLASSES and pid.value != os.getpid():
+            if cls_name not in IGNORED_SHELL_CLASSES and pid_val != os.getpid():
                 win_rect = RECT()
                 if user32.GetWindowRect(hwnd, byref(win_rect)):
                     hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
@@ -704,6 +746,10 @@ class FullscreenWatcher(threading.Thread):
                         )
                         if covers_monitor and proc_name.lower() != "explorer.exe":
                             rect_is_fullscreen = True
+        else:
+            self._cached_hwnd = 0
+            self._cached_pid = 0
+            self._cached_proc_name = ""
 
         # 2. 結合 SHQueryUserNotificationState（偵測 D3D 全螢幕遊戲與簡報模式）
         quns_fullscreen = False
@@ -734,6 +780,13 @@ class FullscreenWatcher(threading.Thread):
                         "windowTitle": current[2],
                     }
                 )
+            try:
+                clip_seq = int(ctypes.windll.user32.GetClipboardSequenceNumber())
+                if clip_seq != self._last_clipboard_seq:
+                    self._last_clipboard_seq = clip_seq
+                    emit({"type": "clipboard-seq", "seq": clip_seq})
+            except Exception:
+                pass
             self._stop.wait(1.0)
 
 
@@ -768,7 +821,7 @@ class LuminanceSamplerWorker(threading.Thread):
     EXTERIOR_OFFSET_PX = 16
     DARK_THRESHOLD = 115.0
     LIGHT_THRESHOLD = 145.0
-    SAMPLE_INTERVAL_SEC = 0.8
+    SAMPLE_INTERVAL_SEC = 1.5
 
     def __init__(self, stop_event: threading.Event) -> None:
         super().__init__(daemon=True, name="LuminanceSamplerWorker")
@@ -779,6 +832,68 @@ class LuminanceSamplerWorker(threading.Thread):
         self._suggested_theme: str = "light"
         self._last_emitted_theme: Optional[str] = None
         self._last_emitted_lum: float = -1.0
+        self._init_gdi_signatures()
+
+    def _init_gdi_signatures(self) -> None:
+        # 關鍵防漏修補：於 64 位元 Windows 必須明確宣告 HDC／HBITMAP／HGDIOBJ／HDESK 指標型別，
+        # 避免 ctypes 預設 c_int 截斷控制代碼，造成 ReleaseDC／DeleteDC／DeleteObject 靜默失敗而洩漏 GDI
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = c_int
+        user32.GetSystemMetrics.argtypes = [c_int]
+        user32.GetSystemMetrics.restype = c_int
+        user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        user32.CloseDesktop.restype = wintypes.BOOL
+
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC,
+            POINTER(BITMAPINFO),
+            wintypes.UINT,
+            POINTER(c_void_p),
+            wintypes.HANDLE,
+            wintypes.DWORD,
+        ]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.BitBlt.argtypes = [
+            wintypes.HDC,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            wintypes.HDC,
+            c_int,
+            c_int,
+            wintypes.DWORD,
+        ]
+        gdi32.BitBlt.restype = wintypes.BOOL
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        gdi32.GetPixel.argtypes = [wintypes.HDC, c_int, c_int]
+        gdi32.GetPixel.restype = wintypes.COLORREF
+
+    def _is_desktop_locked(self) -> bool:
+        user32 = ctypes.windll.user32
+        hdesk = None
+        try:
+            # DESKTOP_SWITCHDESKTOP = 0x0100：鎖定畫面或 UAC 安全桌面下將無法開啟輸入桌面
+            hdesk = user32.OpenInputDesktop(0, False, 0x0100)
+            return not bool(hdesk)
+        except Exception:
+            return False
+        finally:
+            if hdesk:
+                user32.CloseDesktop(hdesk)
 
     def configure(self, enabled: bool, rect: Optional[dict[str, Any]] = None) -> None:
         if isinstance(rect, dict):
@@ -896,12 +1011,6 @@ class LuminanceSamplerWorker(threading.Thread):
     def _read_pixels_via_bitblt(self, points: list[tuple[int, int]]) -> list[tuple[int, int, int]]:
         if not points:
             return []
-        min_x = min(p[0] for p in points)
-        max_x = max(p[0] for p in points)
-        min_y = min(p[1] for p in points)
-        max_y = max(p[1] for p in points)
-        cap_w = max(1, max_x - min_x + 1)
-        cap_h = max(1, max_y - min_y + 1)
 
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
@@ -909,22 +1018,23 @@ class LuminanceSamplerWorker(threading.Thread):
         BI_RGB = 0
         DIB_RGB_COLORS = 0
 
-        screen_dc = user32.GetDC(0)
+        screen_dc = user32.GetDC(None)
         if not screen_dc:
             return []
 
-        mem_dc = 0
-        hbitmap = 0
-        old_obj = 0
+        mem_dc = None
+        hbitmap = None
+        old_obj = None
         try:
             mem_dc = gdi32.CreateCompatibleDC(screen_dc)
             if not mem_dc:
                 return []
 
+            # 僅建立 1×1 DIB Section 逐點取樣外部像素，避免大型 BitBlt（>20,000 px）干擾 DWM 與游標合成
             bmi = BITMAPINFO()
             bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-            bmi.bmiHeader.biWidth = cap_w
-            bmi.bmiHeader.biHeight = -cap_h  # Top-down DIB
+            bmi.bmiHeader.biWidth = 1
+            bmi.bmiHeader.biHeight = -1  # Top-down DIB
             bmi.bmiHeader.biPlanes = 1
             bmi.bmiHeader.biBitCount = 32
             bmi.bmiHeader.biCompression = BI_RGB
@@ -937,22 +1047,17 @@ class LuminanceSamplerWorker(threading.Thread):
                 return []
 
             old_obj = gdi32.SelectObject(mem_dc, hbitmap)
-            ok = gdi32.BitBlt(mem_dc, 0, 0, cap_w, cap_h, screen_dc, min_x, min_y, SRCCOPY)
-            if not ok:
+            if not old_obj:
                 return []
 
-            buf_size = cap_w * cap_h * 4
-            raw_bytes = ctypes.string_at(bits_ptr.value, buf_size)
             rgb_samples: list[tuple[int, int, int]] = []
+            pixel_buf = (ctypes.c_ubyte * 4).from_address(bits_ptr.value)
             for px, py in points:
-                lx = px - min_x
-                ly = py - min_y
-                if 0 <= lx < cap_w and 0 <= ly < cap_h:
-                    idx = (ly * cap_w + lx) * 4
-                    b = raw_bytes[idx]
-                    g = raw_bytes[idx + 1]
-                    r = raw_bytes[idx + 2]
-                    rgb_samples.append((int(r), int(g), int(b)))
+                if gdi32.BitBlt(mem_dc, 0, 0, 1, 1, screen_dc, px, py, SRCCOPY):
+                    b = int(pixel_buf[0])
+                    g = int(pixel_buf[1])
+                    r = int(pixel_buf[2])
+                    rgb_samples.append((r, g, b))
             return rgb_samples
         except Exception as exc:
             log_err(f"BitBlt 背景亮度採樣異常，改用 GetPixel 備援：{exc}")
@@ -964,12 +1069,12 @@ class LuminanceSamplerWorker(threading.Thread):
                 gdi32.DeleteObject(hbitmap)
             if mem_dc:
                 gdi32.DeleteDC(mem_dc)
-            user32.ReleaseDC(0, screen_dc)
+            user32.ReleaseDC(None, screen_dc)
 
     def _read_pixels_via_getpixel(self, points: list[tuple[int, int]]) -> list[tuple[int, int, int]]:
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
-        screen_dc = user32.GetDC(0)
+        screen_dc = user32.GetDC(None)
         if not screen_dc:
             return []
         rgb_samples: list[tuple[int, int, int]] = []
@@ -983,7 +1088,7 @@ class LuminanceSamplerWorker(threading.Thread):
                 b = (colorref >> 16) & 0xFF
                 rgb_samples.append((r, g, b))
         finally:
-            user32.ReleaseDC(0, screen_dc)
+            user32.ReleaseDC(None, screen_dc)
         return rgb_samples
 
     def sample_once(self, explicit_rect: Optional[dict[str, Any]] = None, force_emit: bool = True) -> None:
@@ -1047,10 +1152,11 @@ class LuminanceSamplerWorker(threading.Thread):
                 continue
             if self._stop.is_set():
                 break
-            try:
-                self.sample_once(force_emit=False)
-            except Exception as exc:
-                log_err(f"周圍背景亮度採樣失敗：{exc}")
+            if not self._is_desktop_locked():
+                try:
+                    self.sample_once(force_emit=False)
+                except Exception as exc:
+                    log_err(f"周圍背景亮度採樣失敗：{exc}")
             self._stop.wait(self.SAMPLE_INTERVAL_SEC)
 
 
@@ -1174,6 +1280,10 @@ class SpectrumWorker(threading.Thread):
         super().__init__(daemon=True, name="SpectrumWorker")
         self._stop = stop_event
         self._active_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._playing = False
+        self._consumer_visible = True
+        self._last_was_all_zero = True
         self._smoothed = [0.0] * self.BAND_COUNT
         self._available = False
         self.wasapi_ready = False
@@ -1225,15 +1335,33 @@ class SpectrumWorker(threading.Thread):
                 except Exception:
                     pass
 
-    def set_playing(self, playing: bool) -> None:
-        if playing:
-            self._active_event.set()
-        else:
+    def _sync_active_state(self) -> None:
+        should_run = False
+        emit_reset = False
+        with self._state_lock:
+            should_run = self._playing and self._consumer_visible
             was_active = self._active_event.is_set()
-            self._active_event.clear()
-            if was_active:
-                self._smoothed = [0.0] * self.BAND_COUNT
-                emit({"type": "spectrum", "bands": [0.0] * self.BAND_COUNT})
+            if should_run:
+                self._active_event.set()
+            else:
+                self._active_event.clear()
+                if was_active:
+                    self._smoothed = [0.0] * self.BAND_COUNT
+                    if not self._last_was_all_zero:
+                        self._last_was_all_zero = True
+                        emit_reset = True
+        if emit_reset:
+            emit({"type": "spectrum", "bands": [0.0] * self.BAND_COUNT})
+
+    def set_playing(self, playing: bool) -> None:
+        with self._state_lock:
+            self._playing = bool(playing)
+        self._sync_active_state()
+
+    def set_visible(self, visible: bool) -> None:
+        with self._state_lock:
+            self._consumer_visible = bool(visible)
+        self._sync_active_state()
 
     def _compute_bands(self, raw_bytes: bytes, channels: int, sample_rate: int) -> list[float]:
         np = self._np_mod
@@ -1306,7 +1434,10 @@ class SpectrumWorker(threading.Thread):
                 now = time.monotonic()
                 if now - last_emit >= self.MIN_INTERVAL:
                     bands = self._compute_bands(data, channels, sample_rate)
-                    emit({"type": "spectrum", "bands": bands})
+                    is_all_zero = all(v == 0.0 for v in bands)
+                    if not (is_all_zero and self._last_was_all_zero):
+                        self._last_was_all_zero = is_all_zero
+                        emit({"type": "spectrum", "bands": bands})
                     last_emit = now
         except Exception as exc:
             log_err(f"WASAPI 擷取暫時中斷：{exc}")
@@ -1347,7 +1478,7 @@ class DragApproachWatcher(threading.Thread):
     MIN_START_OFFSET_PX = 48
     LEAVE_BUFFER_X_PX = 40
     LEAVE_BUFFER_Y_PX = 36
-    IDLE_POLL_SEC = 0.06
+    IDLE_POLL_SEC = 0.13  # 待機回落至 130ms 低頻，避免頻繁呼叫 GetAsyncKeyState 干擾滑鼠
     ACTIVE_POLL_SEC = 0.028  # ~35Hz 僅於按住左鍵拖曳時啟動
 
     def __init__(self, stop_event: threading.Event) -> None:
@@ -1412,23 +1543,82 @@ class DragApproachWatcher(threading.Thread):
                 zone = dict(self._zone) if self._zone is not None else None
 
             if zone is None:
-                self._stop.wait(0.15)
+                self._stop.wait(0.2)
                 continue
 
-            is_down = bool(user32.GetAsyncKeyState(self.VK_LBUTTON) & 0x8000)
+            try:
+                is_down = bool(user32.GetAsyncKeyState(self.VK_LBUTTON) & 0x8000)
 
-            if is_down and not self._was_down:
-                self._was_down = True
+                if is_down and not self._was_down:
+                    self._was_down = True
+                    if user32.GetCursorPos(byref(pt)):
+                        min_offset = int(round(self.MIN_START_OFFSET_PX * zone["dpiScale"]))
+                        # 關鍵防誤觸護欄：僅在滑鼠最初按下位置位於頂端熱區下方外部（> 48px）時才啟動接住偵測
+                        self._armed = (pt.y - zone["monitorTop"]) > min_offset
+                    else:
+                        self._armed = False
+                    self._stop.wait(self.ACTIVE_POLL_SEC if self._armed else self.IDLE_POLL_SEC)
+                    continue
+
+                if not is_down:
+                    was_active = False
+                    with self._lock:
+                        if self._active:
+                            self._active = False
+                            was_active = True
+                        self._armed = False
+                        self._was_down = False
+                    if was_active:
+                        emit({"type": "drag-approach", "phase": "leave"})
+                    self._stop.wait(self.IDLE_POLL_SEC)
+                    continue
+
+                # 左鍵持續按住中
+                if not self._armed:
+                    self._stop.wait(self.IDLE_POLL_SEC)
+                    continue
+
                 if user32.GetCursorPos(byref(pt)):
-                    min_offset = int(round(self.MIN_START_OFFSET_PX * zone["dpiScale"]))
-                    # 關鍵防誤觸護欄：僅在滑鼠最初按下位置位於頂端熱區下方外部（> 48px）時才啟動接住偵測
-                    self._armed = (pt.y - zone["monitorTop"]) > min_offset
-                else:
-                    self._armed = False
-                self._stop.wait(self.ACTIVE_POLL_SEC if self._armed else self.IDLE_POLL_SEC)
-                continue
+                    cx = int(pt.x)
+                    cy = int(pt.y)
+                    scale = zone["dpiScale"]
+                    if not self._active:
+                        if (
+                            zone["left"] <= cx <= zone["right"]
+                            and zone["top"] <= cy <= zone["bottom"]
+                        ):
+                            with self._lock:
+                                self._active = True
+                            emit(
+                                {
+                                    "type": "drag-approach",
+                                    "phase": "enter",
+                                    "cursorX": cx,
+                                    "cursorY": cy,
+                                }
+                            )
+                    else:
+                        buf_x = self.LEAVE_BUFFER_X_PX * scale
+                        buf_y = self.LEAVE_BUFFER_Y_PX * scale
+                        in_buffered = (
+                            (zone["left"] - buf_x) <= cx <= (zone["right"] + buf_x)
+                            and (zone["monitorTop"] - 4) <= cy <= (zone["bottom"] + buf_y)
+                        )
+                        if not in_buffered:
+                            with self._lock:
+                                self._active = False
+                            emit(
+                                {
+                                    "type": "drag-approach",
+                                    "phase": "leave",
+                                    "cursorX": cx,
+                                    "cursorY": cy,
+                                }
+                            )
 
-            if not is_down:
+                self._stop.wait(self.ACTIVE_POLL_SEC)
+            except Exception as exc:
+                log_err(f"頂端拖放感應異常，已重設回待機低頻：{exc}")
                 was_active = False
                 with self._lock:
                     if self._active:
@@ -1439,52 +1629,6 @@ class DragApproachWatcher(threading.Thread):
                 if was_active:
                     emit({"type": "drag-approach", "phase": "leave"})
                 self._stop.wait(self.IDLE_POLL_SEC)
-                continue
-
-            # 左鍵持續按住中
-            if not self._armed:
-                self._stop.wait(self.IDLE_POLL_SEC)
-                continue
-
-            if user32.GetCursorPos(byref(pt)):
-                cx = int(pt.x)
-                cy = int(pt.y)
-                scale = zone["dpiScale"]
-                if not self._active:
-                    if (
-                        zone["left"] <= cx <= zone["right"]
-                        and zone["top"] <= cy <= zone["bottom"]
-                    ):
-                        with self._lock:
-                            self._active = True
-                        emit(
-                            {
-                                "type": "drag-approach",
-                                "phase": "enter",
-                                "cursorX": cx,
-                                "cursorY": cy,
-                            }
-                        )
-                else:
-                    buf_x = self.LEAVE_BUFFER_X_PX * scale
-                    buf_y = self.LEAVE_BUFFER_Y_PX * scale
-                    in_buffered = (
-                        (zone["left"] - buf_x) <= cx <= (zone["right"] + buf_x)
-                        and (zone["monitorTop"] - 4) <= cy <= (zone["bottom"] + buf_y)
-                    )
-                    if not in_buffered:
-                        with self._lock:
-                            self._active = False
-                        emit(
-                            {
-                                "type": "drag-approach",
-                                "phase": "leave",
-                                "cursorX": cx,
-                                "cursorY": cy,
-                            }
-                        )
-
-            self._stop.wait(self.ACTIVE_POLL_SEC)
 
 
 # ========================
@@ -1641,6 +1785,14 @@ def _make_devpropkey(d1: int, d2: int, d3: int, d4: tuple[int, ...], pid: int) -
 DEVPKEY_DEVICE_DESC = _make_devpropkey(
     0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0), 2
 )
+# DEVPKEY_Device_Service: {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 4
+DEVPKEY_DEVICE_SERVICE = _make_devpropkey(
+    0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0), 4
+)
+# DEVPKEY_Device_Class: {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 7
+DEVPKEY_DEVICE_CLASS = _make_devpropkey(
+    0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0), 7
+)
 # DEVPKEY_Device_FriendlyName: {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14
 DEVPKEY_DEVICE_FRIENDLY_NAME = _make_devpropkey(
     0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0), 14
@@ -1706,8 +1858,69 @@ def _is_ignored_bt_name(name: str) -> bool:
     return False
 
 
+BT_INPUT_CLASSES = {"hidclass", "mouse", "keyboard", "bluetoothvirtual"}
+BT_AUDIO_CLASSES = {"media", "audioendpoint"}
+BT_INPUT_SERVICES = ("mouhid", "kbdhid", "hidbth", "hidusb", "i8042prt")
+BT_INPUT_KEYWORDS = (
+    "mouse",
+    "keyboard",
+    "keypad",
+    "pointer",
+    "trackpad",
+    "touchpad",
+    "gamepad",
+    "controller",
+    "joystick",
+    "stylus",
+    "receiver",
+    "滑鼠",
+    "鍵盤",
+    "指標",
+    "觸控板",
+    "手把",
+    "搖桿",
+    "接收器",
+)
+BT_AUDIO_KEYWORDS = (
+    "audio",
+    "head",
+    "ear",
+    "pods",
+    "buds",
+    "speaker",
+    "airpods",
+    "hands-free",
+    "stereo",
+    "音訊",
+    "耳機",
+    "喇叭",
+    "立體聲",
+    "免持",
+)
+
+
+def _is_input_bt_device(name: str, dev_class: str, service: str) -> bool:
+    cls_l = (dev_class or "").strip().lower()
+    svc_l = (service or "").strip().lower()
+    text_l = (name or "").strip().lower()
+    if cls_l in BT_INPUT_CLASSES:
+        return True
+    if any(svc_l == s or s in svc_l for s in BT_INPUT_SERVICES):
+        return True
+    return any(kw in text_l for kw in BT_INPUT_KEYWORDS)
+
+
+def _is_audio_bt_device(enumerator: str, text: str, dev_class: str) -> bool:
+    cls_l = (dev_class or "").strip().lower()
+    if enumerator == "BTHHFENUM" or cls_l in BT_AUDIO_CLASSES:
+        return True
+    lower = (text or "").strip().lower()
+    return any(kw in lower for kw in BT_AUDIO_KEYWORDS)
+
+
 class BluetoothDeviceWatcher(threading.Thread):
-    POLL_INTERVAL_SEC = 3.0
+    # 嚴禁高頻掃描藍牙／HID（容易直接造成無線滑鼠瞬卡），僅每 25 秒低頻偵測音訊裝置
+    POLL_INTERVAL_SEC = 25.0
     DIGCF_PRESENT = 0x00000002
     DIGCF_ALLCLASSES = 0x00000004
     DEVPROP_TYPE_BYTE = 0x00000003
@@ -1823,10 +2036,11 @@ class BluetoothDeviceWatcher(threading.Thread):
         if sa is None:
             return []
 
-        invalid_handle = c_void_p(-1).value
+        invalid_handle = ctypes.c_void_p(-1).value
         containers: dict[str, dict[str, Any]] = {}
 
-        for enumerator in ("BTHENUM", "BTHHFENUM", "BTHLE"):
+        # 僅掃描傳統音訊藍牙列舉器（排除 BTHLE 低功耗滑鼠／鍵盤／HID 週邊，杜絕干擾無線滑鼠）
+        for enumerator in ("BTHENUM", "BTHHFENUM"):
             hdev = sa.SetupDiGetClassDevsW(
                 None, enumerator, None, self.DIGCF_ALLCLASSES | self.DIGCF_PRESENT
             )
@@ -1841,12 +2055,21 @@ class BluetoothDeviceWatcher(threading.Thread):
                         break
                     index += 1
 
+                    dev_class = self._read_string_prop(hdev, dev_info, DEVPKEY_DEVICE_CLASS)
+                    dev_service = self._read_string_prop(hdev, dev_info, DEVPKEY_DEVICE_SERVICE)
                     raw_friendly = self._read_string_prop(hdev, dev_info, DEVPKEY_DEVICE_FRIENDLY_NAME)
                     raw_desc = self._read_string_prop(hdev, dev_info, DEVPKEY_DEVICE_DESC)
+                    combined_text = f"{raw_friendly} {raw_desc}"
+
+                    # 嚴格跳過 HID／滑鼠／鍵盤等輸入裝置，防止無線滑鼠卡頓
+                    if _is_input_bt_device(combined_text, dev_class, dev_service):
+                        continue
+
                     candidate_name = _clean_bt_device_name(raw_friendly or raw_desc)
                     if _is_ignored_bt_name(candidate_name):
                         continue
 
+                    is_audio = _is_audio_bt_device(enumerator, combined_text, dev_class)
                     container_id = self._read_container_id(hdev, dev_info) or f"{enumerator}:{candidate_name.lower()}"
                     is_connected = self._read_bool_prop(hdev, dev_info, DEVPKEY_DEVICE_IS_CONNECTED)
                     battery = self._read_battery_prop(hdev, dev_info)
@@ -1858,11 +2081,7 @@ class BluetoothDeviceWatcher(threading.Thread):
                             "name": candidate_name,
                             "connected": bool(is_connected) if is_connected is not None else False,
                             "batteryPercent": battery,
-                            "isAudioHint": enumerator == "BTHHFENUM"
-                            or any(
-                                kw in (raw_friendly + " " + raw_desc).lower()
-                                for kw in ("audio", "head", "ear", "pods", "buds", "speaker", "音訊", "耳機", "喇叭")
-                            ),
+                            "isAudioHint": is_audio,
                         }
                         containers[container_id] = entry
                     else:
@@ -1873,7 +2092,7 @@ class BluetoothDeviceWatcher(threading.Thread):
                             entry["connected"] = True
                         if battery is not None:
                             entry["batteryPercent"] = battery
-                        if enumerator == "BTHHFENUM":
+                        if is_audio:
                             entry["isAudioHint"] = True
             except Exception as exc:
                 log_err(f"掃描藍牙枚舉器 {enumerator} 異常：{exc}")
@@ -1885,8 +2104,8 @@ class BluetoothDeviceWatcher(threading.Thread):
 
         devices: list[dict[str, Any]] = []
         for item in containers.values():
-            # 過濾掉與音訊／電量無關的系統裝置，但保留所有帶電量或音訊特徵的藍牙周邊
-            if not item["isAudioHint"] and item["batteryPercent"] is None:
+            # 僅回報具備音訊特徵的藍牙耳機／喇叭，絕不納入帶電量的滑鼠／鍵盤或一般週邊
+            if not item["isAudioHint"]:
                 continue
             devices.append(
                 {
@@ -2078,10 +2297,20 @@ class SmtcBridge:
         self._refresh_task = self._loop.create_task(_debounced())
 
     def _on_manager_sessions_changed(self, _sender: Any, _args: Any) -> None:
-        self._loop.call_soon_threadsafe(lambda: self._schedule_refresh(0.06, False))
+        if self._stop_requested:
+            return
+        try:
+            self._loop.call_soon_threadsafe(lambda: self._schedule_refresh(0.06, False))
+        except RuntimeError:
+            pass
 
     def _on_session_event(self, _sender: Any, _args: Any) -> None:
-        self._loop.call_soon_threadsafe(lambda: self._schedule_refresh(0.08, False))
+        if self._stop_requested:
+            return
+        try:
+            self._loop.call_soon_threadsafe(lambda: self._schedule_refresh(0.08, False))
+        except RuntimeError:
+            pass
 
     def _detach_session_listeners(self) -> None:
         if not self._session:
@@ -2815,6 +3044,8 @@ async def main() -> None:
                     enabled=bool(msg.get("enabled", False)),
                     zone=msg.get("zone") if isinstance(msg.get("zone"), dict) else None,
                 )
+            elif msg_type == "spectrum":
+                spectrum.set_visible(bool(msg.get("enabled", True)))
             elif msg_type == "power":
                 if msg.get("action") == "query":
                     power_watcher.query_once(force_emit=True)
@@ -2864,6 +3095,10 @@ async def main() -> None:
         await asyncio.sleep(0.25)
 
     periodic_task.cancel()
+    try:
+        await periodic_task
+    except asyncio.CancelledError:
+        pass
     bridge.stop()
 
 

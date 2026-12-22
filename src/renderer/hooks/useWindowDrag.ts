@@ -28,8 +28,9 @@ export interface UseWindowDragResult {
 /**
  * 靈動島本體自由拖動鉤子：
  * - 僅響應滑鼠左鍵（button === 0）且略過按鈕／輸入框／滑桿等互動元素。
- * - 位移嚴格超過 6px 才進入拖動狀態；拖動放開後立即抑制隨後的 click／dblclick，嚴防誤觸展開。
- * - 透過 requestAnimationFrame 合併高頻移動事件，經由主程序 win.setPosition(x, y) 絲滑跟隨。
+ * - 渲染層僅負責判定左鍵位移是否超過 6px 拖動門檻與放開事件，絕不以 e.screenX / e.screenY 推算視窗座標。
+ * - 進入拖動後交由主程序單一 DIP 基準錨點（screen.getCursorScreenPoint() + win.getBounds()）
+ *   與 16ms 拖動迴圈即時跟隨並執行遲滯磁吸；放開後抑制隨後的 click／dblclick，嚴防誤觸展開。
  */
 export function useWindowDrag(): UseWindowDragResult {
   const [isDraggingWindow, setIsDraggingWindow] = useState(false)
@@ -76,31 +77,30 @@ export function useWindowDrag(): UseWindowDragResult {
       cleanupRef.current?.()
       cleanupRef.current = null
 
-      const startScreenX = event.screenX
-      const startScreenY = event.screenY
+      const startClientX = event.clientX
+      const startClientY = event.clientY
       const pointerId = event.pointerId
       const captureTarget = event.currentTarget
 
+      // 左鍵按下當下先預存主程序 DIP 基準錨點（不啟動拖動、不阻礙點擊展開），跨越 6px 後零落後貼齊游標
+      void window.pureIsland?.window.dragPrepare()
+
       let dragActive = false
-      let lastDeltaX = 0
-      let lastDeltaY = 0
       let rafId: number | null = null
       let finalized = false
 
       const flushMove = (): void => {
         rafId = null
         if (!dragActive || finalized) return
-        void window.pureIsland?.window.dragMove(lastDeltaX, lastDeltaY)
+        void window.pureIsland?.window.dragMove()
       }
 
       const handlePointerMove = (moveEvent: PointerEvent): void => {
         if (finalized) return
-        const dx = moveEvent.screenX - startScreenX
-        const dy = moveEvent.screenY - startScreenY
-        lastDeltaX = dx
-        lastDeltaY = dy
-
         if (!dragActive) {
+          // 視窗尚未開始移動前，clientX / clientY 差值純粹代表游標位移，不受跨螢幕 DPI 差異干擾
+          const dx = moveEvent.clientX - startClientX
+          const dy = moveEvent.clientY - startClientY
           if (!hasExceededDragThreshold(dx, dy, DRAG_START_THRESHOLD_PX)) {
             return
           }
@@ -111,8 +111,7 @@ export function useWindowDrag(): UseWindowDragResult {
           } catch {
             // 忽略合成測試事件不支援 pointer capture 的情況
           }
-          void window.pureIsland?.window.dragStart(startScreenX, startScreenY)
-          void window.pureIsland?.window.dragMove(dx, dy)
+          void window.pureIsland?.window.dragStart()
           return
         }
 
@@ -121,7 +120,7 @@ export function useWindowDrag(): UseWindowDragResult {
         }
       }
 
-      const finishDrag = (endEvent?: PointerEvent): void => {
+      const finishDrag = (): void => {
         if (finalized) return
         finalized = true
 
@@ -145,17 +144,15 @@ export function useWindowDrag(): UseWindowDragResult {
         }
 
         if (dragActive) {
-          const finalDx = endEvent ? endEvent.screenX - startScreenX : lastDeltaX
-          const finalDy = endEvent ? endEvent.screenY - startScreenY : lastDeltaY
           suppressClickRef.current = true
           scheduleSuppressClear()
           setIsDraggingWindow(false)
-          void window.pureIsland?.window.dragEnd(finalDx, finalDy)
+          void window.pureIsland?.window.dragEnd()
         }
       }
 
-      const handlePointerUp = (upEvent: PointerEvent): void => {
-        finishDrag(upEvent)
+      const handlePointerUp = (): void => {
+        finishDrag()
       }
 
       const handlePointerCancel = (): void => {

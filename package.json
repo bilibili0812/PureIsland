@@ -1,6 +1,6 @@
 {
   "name": "pure-island",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "PureIsland — Windows 桌面常駐純白極簡靈動島",
   "main": "./out/main/index.js",
   "author": "PureIsland",

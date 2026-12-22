@@ -12,6 +12,7 @@ import { existsSync, promises as fs } from 'fs'
 import { dirname, join } from 'path'
 import { promisify } from 'util'
 import { LowBatteryAlertTracker } from '@shared/hudPriority'
+import { buildCommittedPositionSettingsPatch } from '@shared/windowDrag'
 import {
   THEME_MODE_LABELS,
   THEME_MODE_ORDER,
@@ -170,6 +171,9 @@ let settingsService: SettingsService | null = null
 let trayManager: TrayManager | null = null
 const powerAlertTracker = new LowBatteryAlertTracker()
 let liveEventSeq = 0
+let spectrumConsumerVisible = true
+let dragApproachLeaveTimer: NodeJS.Timeout | null = null
+let lastLyricsDispatchKey = ''
 
 const handleNativeThemeUpdated = (): void => {
   broadcastThemeState()
@@ -181,6 +185,22 @@ const handlePowerOnAc = (): void => {
 
 const handlePowerOnBattery = (): void => {
   mediaService?.queryPowerStatus()
+}
+
+const handleScreenLocked = (): void => {
+  windowManager?.setScreenLocked(true)
+  clipboardService?.setPaused(true)
+  syncLuminanceSampler(false)
+  syncDragApproachWatcher()
+  syncSpectrumActive()
+}
+
+const handleScreenUnlocked = (): void => {
+  windowManager?.setScreenLocked(false)
+  clipboardService?.setPaused(false)
+  syncLuminanceSampler(true)
+  syncDragApproachWatcher()
+  syncSpectrumActive()
 }
 
 let disposeIpc: (() => void) | null = null
@@ -297,6 +317,11 @@ function syncLuminanceSampler(forceSampleNow = false): void {
   mediaService.setLuminanceSampling(shouldSample, rect, forceSampleNow)
 }
 
+function syncSpectrumActive(): void {
+  if (!mediaService || !windowManager) return
+  mediaService.setSpectrumActive(spectrumConsumerVisible && !windowManager.isHidden())
+}
+
 async function resetIslandPosition(): Promise<WindowPositionState> {
   if (settingsService) {
     await settingsService.update({
@@ -328,23 +353,7 @@ async function commitDraggedWindowPosition(
   const displays = windowManager.getDisplays()
   const matchedDisplay = displays.find((d) => d.id === finalState.displayId)
   const isPrimary = matchedDisplay?.isPrimary ?? true
-
-  if (finalState.snappedToTopCenter) {
-    await settingsService.update({
-      customPosition: null,
-      displayId: isPrimary ? null : finalState.displayId,
-      horizontalOffsetPx: 0
-    })
-  } else {
-    await settingsService.update({
-      customPosition: {
-        displayId: finalState.displayId,
-        relativeX: finalState.relativeX,
-        relativeY: finalState.relativeY
-      },
-      displayId: finalState.displayId
-    })
-  }
+  await settingsService.update(buildCommittedPositionSettingsPatch(finalState, isPrimary))
   syncLuminanceSampler(true)
   return windowManager.getPositionState()
 }
@@ -368,6 +377,10 @@ function handleDragApproachPhase(phase: 'enter' | 'leave'): void {
   if (windowManager.isHidden()) return
 
   if (phase === 'enter') {
+    if (dragApproachLeaveTimer) {
+      clearTimeout(dragApproachLeaveTimer)
+      dragApproachLeaveTimer = null
+    }
     windowManager.setDragApproachActive(true)
     sendToRenderer(IPC_CHANNELS.ISLAND_COMMAND, {
       type: 'drag-approach-enter'
@@ -377,7 +390,11 @@ function handleDragApproachPhase(phase: 'enter' | 'leave'): void {
       type: 'drag-approach-leave'
     } satisfies IslandCommandEvent)
     // 允許 300ms 內落入 drop；若未成行則交由渲染層轉回 collapsed 並由 WindowManager 自動恢復穿透
-    setTimeout(() => {
+    if (dragApproachLeaveTimer) {
+      clearTimeout(dragApproachLeaveTimer)
+    }
+    dragApproachLeaveTimer = setTimeout(() => {
+      dragApproachLeaveTimer = null
       if (windowManager && windowManager.getIslandMode() !== 'drag-target') {
         windowManager.setDragApproachActive(false)
       }
@@ -553,9 +570,22 @@ async function bootstrap(): Promise<void> {
     (forceLuminanceSample = false) => {
       syncLuminanceSampler(forceLuminanceSample)
       syncDragApproachWatcher()
+      syncSpectrumActive()
     },
     (hwnd) => {
       mediaService?.patchWindowFrame(hwnd)
+    },
+    (hovered) => {
+      sendToRenderer(IPC_CHANNELS.ISLAND_COMMAND, {
+        type: 'cursor-hover',
+        hovered
+      } satisfies IslandCommandEvent)
+    },
+    (snapActive) => {
+      sendToRenderer(IPC_CHANNELS.ISLAND_COMMAND, {
+        type: 'drag-snap-preview',
+        snapActive
+      } satisfies IslandCommandEvent)
     }
   )
 
@@ -656,7 +686,14 @@ async function bootstrap(): Promise<void> {
     preferStandaloneBridge: app.isPackaged,
     onStateChange: (mediaState) => {
       sendToRenderer(IPC_CHANNELS.MEDIA_STATE_UPDATED, mediaState)
-      lyricsService?.handleMediaState(mediaState)
+      const track = mediaState.hasMedia ? mediaState.track : null
+      const lyricsKey = track
+        ? `${mediaState.activeSessionKey ?? ''}|${track.sourceApp}|${track.title}|${track.artist}|${track.album}|${Math.round(track.durationSec)}`
+        : 'none'
+      if (lyricsKey !== lastLyricsDispatchKey) {
+        lastLyricsDispatchKey = lyricsKey
+        lyricsService?.handleMediaState(mediaState)
+      }
     },
     onVolumeChange: (volumeState) => {
       sendToRenderer(IPC_CHANNELS.VOLUME_STATE_UPDATED, volumeState)
@@ -675,6 +712,9 @@ async function bootstrap(): Promise<void> {
     },
     onDragApproach: (phase) => {
       handleDragApproachPhase(phase)
+    },
+    onClipboardSequence: (seq) => {
+      clipboardService?.notifyNativeSequence(seq)
     },
     onPowerStatus: (status) => {
       handlePowerStatusUpdate(status)
@@ -699,6 +739,10 @@ async function bootstrap(): Promise<void> {
   nativeTheme.on('updated', handleNativeThemeUpdated)
   powerMonitor.on('on-ac', handlePowerOnAc)
   powerMonitor.on('on-battery', handlePowerOnBattery)
+  powerMonitor.on('lock-screen', handleScreenLocked)
+  powerMonitor.on('unlock-screen', handleScreenUnlocked)
+  powerMonitor.on('suspend', handleScreenLocked)
+  powerMonitor.on('resume', handleScreenUnlocked)
 
   disposeIpc = registerIpcHandlers({
     windowManager,
@@ -719,6 +763,10 @@ async function bootstrap(): Promise<void> {
     onSimulateDragApproach: handleDragApproachPhase,
     onCommitWindowDrag: commitDraggedWindowPosition,
     onResetWindowPosition: resetIslandPosition,
+    onSetSpectrumActive: (active) => {
+      spectrumConsumerVisible = active
+      syncSpectrumActive()
+    },
     onShowCapsuleContextMenu: showCapsuleContextMenu,
     onHideTemporarily: () => {
       windowManager?.hideTemporarily()
@@ -731,6 +779,7 @@ async function bootstrap(): Promise<void> {
   windowManager.createWindow()
   syncLuminanceSampler()
   syncDragApproachWatcher()
+  syncSpectrumActive()
 
   if (!isTestMode) {
     trayManager = new TrayManager({
@@ -776,9 +825,17 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  if (dragApproachLeaveTimer) {
+    clearTimeout(dragApproachLeaveTimer)
+    dragApproachLeaveTimer = null
+  }
   nativeTheme.removeListener('updated', handleNativeThemeUpdated)
   powerMonitor.removeListener('on-ac', handlePowerOnAc)
   powerMonitor.removeListener('on-battery', handlePowerOnBattery)
+  powerMonitor.removeListener('lock-screen', handleScreenLocked)
+  powerMonitor.removeListener('unlock-screen', handleScreenUnlocked)
+  powerMonitor.removeListener('suspend', handleScreenLocked)
+  powerMonitor.removeListener('resume', handleScreenUnlocked)
   disposeIpc?.()
   disposeIpc = null
   trayManager?.destroy()

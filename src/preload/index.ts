@@ -43,9 +43,10 @@ export interface PureIslandApi {
     clearFullscreenOverride: () => void
     getDisplays: () => Promise<DisplayInfo[]>
     getPosition: () => Promise<WindowPositionState>
-    dragStart: (screenX: number, screenY: number) => Promise<WindowPositionState>
-    dragMove: (deltaX: number, deltaY: number) => Promise<WindowPositionState>
-    dragEnd: (deltaX: number, deltaY: number) => Promise<WindowPositionState>
+    dragPrepare: () => Promise<void>
+    dragStart: () => Promise<WindowPositionState>
+    dragMove: () => Promise<WindowPositionState>
+    dragEnd: () => Promise<WindowPositionState>
     resetPosition: () => Promise<WindowPositionState>
     showContextMenu: () => Promise<void>
     hideTemporarily: () => Promise<void>
@@ -59,6 +60,7 @@ export interface PureIslandApi {
     getState: () => Promise<MediaState>
     control: (input: MediaControlInput) => Promise<void>
     selectSession: (sessionKey: string | null) => Promise<MediaState>
+    setSpectrumActive: (active: boolean) => Promise<void>
     reconnect: () => Promise<void>
     onStateUpdated: (listener: (state: MediaState) => void) => () => void
   }
@@ -189,12 +191,10 @@ const api: PureIslandApi = {
     },
     getDisplays: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_GET_DISPLAYS),
     getPosition: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_GET_POSITION),
-    dragStart: (screenX: number, screenY: number) =>
-      ipcRenderer.invoke(IPC_CHANNELS.WINDOW_DRAG_START, { screenX, screenY }),
-    dragMove: (deltaX: number, deltaY: number) =>
-      ipcRenderer.invoke(IPC_CHANNELS.WINDOW_DRAG_MOVE, { deltaX, deltaY }),
-    dragEnd: (deltaX: number, deltaY: number) =>
-      ipcRenderer.invoke(IPC_CHANNELS.WINDOW_DRAG_END, { deltaX, deltaY }),
+    dragPrepare: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_DRAG_PREPARE),
+    dragStart: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_DRAG_START),
+    dragMove: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_DRAG_MOVE),
+    dragEnd: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_DRAG_END),
     resetPosition: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_RESET_POSITION),
     showContextMenu: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_SHOW_CONTEXT_MENU),
     hideTemporarily: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_HIDE_TEMPORARILY)
@@ -210,6 +210,8 @@ const api: PureIslandApi = {
     control: (input: MediaControlInput) => ipcRenderer.invoke(IPC_CHANNELS.MEDIA_CONTROL, input),
     selectSession: (sessionKey: string | null) =>
       ipcRenderer.invoke(IPC_CHANNELS.MEDIA_SELECT_SESSION, { sessionKey }),
+    setSpectrumActive: (active: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEDIA_SET_SPECTRUM_ACTIVE, { active }),
     reconnect: () => ipcRenderer.invoke(IPC_CHANNELS.MEDIA_RECONNECT),
     onStateUpdated: (listener) => subscribeChannel(IPC_CHANNELS.MEDIA_STATE_UPDATED, listener)
   },
